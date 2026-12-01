@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hass_ensto_ble.const import DOMAIN
@@ -168,3 +169,30 @@ async def test_floor_only_omits_room_temp_and_cleans_stale_registry_entry(
         entity_reg.async_get_entity_id("sensor", DOMAIN, "aa:bb:cc:dd:ee:ff_room_temp")
         is None
     )
+
+
+async def test_datetime_sensor_dispatcher_update_thread_safe(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_ble_client: MagicMock,
+) -> None:
+    """Test EnstoDateTimeSensor handles ensto_datetime_update_ dispatch on the event loop."""
+    mock_config_entry.add_to_hass(hass)
+
+    patches = _patch_manager_for_setup(mock_ble_client)
+    with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9]:
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+
+        entity_reg = er.async_get(hass)
+        dt_entity_id = entity_reg.async_get_entity_id(
+            "sensor", DOMAIN, "aa:bb:cc:dd:ee:ff_datetime"
+        )
+        assert dt_entity_id is not None
+
+        async_dispatcher_send(hass, f"ensto_datetime_update_{TEST_MAC}")
+        await hass.async_block_till_done()
+
+        dt_state = hass.states.get(dt_entity_id)
+        assert dt_state is not None
+        assert dt_state.state not in ("unknown", "unavailable")

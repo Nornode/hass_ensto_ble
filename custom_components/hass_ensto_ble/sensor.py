@@ -14,7 +14,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     STATE_UNAVAILABLE,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -213,6 +213,7 @@ class EnstoDateTimeSensor(EnstoConfigEntity, SensorEntity):
         )
         self._update_display_time()
 
+    @callback
     def _handle_datetime_update(self) -> None:
         """Update display when clock sync dispatches."""
         self._update_display_time()
