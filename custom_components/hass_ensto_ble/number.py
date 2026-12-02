@@ -36,7 +36,6 @@ async def async_setup_entry(
         EnstoBoostDurationNumber(manager),
         EnstoBoostOffsetNumber(manager),
         EnstoBoostPowerOffsetNumber(manager),
-        EnstoRoomSensorCalibrationNumber(manager),
         EnstoHeatingPowerNumber(manager),
         EnstoEnergyUnitPriceNumber(manager, currency),
         EnstoVacationTempOffsetNumber(manager),
@@ -44,12 +43,21 @@ async def async_setup_entry(
     ]
 
     model = manager.model_number if manager.model_number else ""
+
+    # ECO10 is a floor thermostat without a room sensor
+    if "ECO10" not in model:
+        entities.append(EnstoRoomSensorCalibrationNumber(manager))
+
+    # Add floor limit numbers only for ECO16 models
     if "ECO16" in model:
         entities.extend([
             EnstoFloorLimitNumber(manager, "low"),
             EnstoFloorLimitNumber(manager, "high"),
-            EnstoFloorAreaNumber(manager),
         ])
+
+    # Add floor area number for models with a floor sensor
+    if "ECO16" in model or "ECO10" in model:
+        entities.append(EnstoFloorAreaNumber(manager))
 
     if manager.supports_external_control():
         entities.extend([

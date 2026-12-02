@@ -1,4 +1,6 @@
 """Base entity for Ensto BLE integration."""
+import contextlib
+
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -13,6 +15,13 @@ class EnstoBaseEntity(Entity):
     def __init__(self, manager):
         """Initialize the base entity."""
         self._manager = manager
+
+    def _coordinator_lock(self):
+        """Return the coordinator's update lock, or a no-op context manager."""
+        coordinator = getattr(self._manager, "coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "lock"):
+            return coordinator.lock
+        return contextlib.nullcontext()
 
     @property
     def available(self) -> bool:
@@ -53,6 +62,12 @@ class EnstoCoordinatorEntity(CoordinatorEntity):
         """Initialize the coordinator entity."""
         super().__init__(coordinator)
         self._manager = manager
+
+    def _coordinator_lock(self):
+        """Return the coordinator's update lock, or a no-op context manager."""
+        if hasattr(self.coordinator, "lock"):
+            return self.coordinator.lock
+        return contextlib.nullcontext()
 
     @property
     def available(self) -> bool:

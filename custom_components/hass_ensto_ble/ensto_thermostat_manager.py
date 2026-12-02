@@ -128,6 +128,7 @@ class EnstoThermostatManager:
 
         model = self.model_number or ""
         is_eco16 = "ECO16" in model
+        has_floor_sensor = is_eco16 or "ECO10" in model
         supports_ext = self.supports_external_control()
 
         try:
@@ -172,6 +173,7 @@ class EnstoThermostatManager:
                 if fl:
                     self.config_data["floor_limits"] = fl
 
+            if has_floor_sensor:
                 fs = await self.read_floor_sensor_type()
                 if fs:
                     self.config_data["floor_sensor_type"] = fs
@@ -360,8 +362,13 @@ class EnstoThermostatManager:
                 await self.write_factory_reset_id(stored_id)
                 self._authenticated = True
 
-                # Read and store model number and device name after successful connection
-                self.model_number = await self.read_model_number()
+                # Read and store model number and device name after successful connection.
+                # Entities depend on the model, so a failed read fails the connection
+                # instead of replacing a known model with None.
+                model_number = await self.read_model_number()
+                if model_number is None:
+                    raise Exception("Could not read model number")
+                self.model_number = model_number
                 self.device_name = await self.read_device_name()
                 
                 _LOGGER.info("Successfully verified Factory Reset ID and read model number")

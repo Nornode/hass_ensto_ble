@@ -126,35 +126,36 @@ class EnstoVacationDateTimeEntity(EnstoBaseEntity, DateTimeEntity):
            power_value = int(float(power_state.state)) if power_state and power_state.state not in ['unknown', 'unavailable'] else current_settings['offset_percentage']
            
            # Write values to the device
-           success = await self._manager.write_vacation_time(
-               time_from=time_from,
-               time_to=time_to,
-               offset_temperature=temp_value,
-               offset_percentage=power_value,
-               enabled=current_settings.get('enabled', False)
-           )
+           async with self._coordinator_lock():
+               success = await self._manager.write_vacation_time(
+                   time_from=time_from,
+                   time_to=time_to,
+                   offset_temperature=temp_value,
+                   offset_percentage=power_value,
+                   enabled=current_settings.get('enabled', False)
+               )
 
-           if success:
-               # After writing, read back the values to ensure synchronization
-               # Add a small delay to allow device to process the change
-               await sleep(0.5)  # Give device 500ms to process the change
-               verify_settings = await self._manager.read_vacation_time()
-               
-               if verify_settings:
-                   # Verify that the value is actually what we requested and use device's value
-                   verified_value = verify_settings['time_from'] if self._date_type == 'start' else verify_settings['time_to']
-                   self._attr_native_value = verified_value
+               if success:
+                   # After writing, read back the values to ensure synchronization
+                   # Add a small delay to allow device to process the change
+                   await sleep(0.5)  # Give device 500ms to process the change
+                   verify_settings = await self._manager.read_vacation_time()
+                   
+                   if verify_settings:
+                       # Verify that the value is actually what we requested and use device's value
+                       verified_value = verify_settings['time_from'] if self._date_type == 'start' else verify_settings['time_to']
+                       self._attr_native_value = verified_value
+                   else:
+                       # If verification read fails, revert to original value
+                       _LOGGER.error("Failed to verify vacation time update")
+                       self._attr_native_value = original_value
                else:
-                   # If verification read fails, revert to original value
-                   _LOGGER.error("Failed to verify vacation time update")
+                   # If write fails, revert to original value
+                   _LOGGER.error("Failed to update vacation %s time", self._date_type)
                    self._attr_native_value = original_value
-           else:
-               # If write fails, revert to original value
-               _LOGGER.error("Failed to update vacation %s time", self._date_type)
-               self._attr_native_value = original_value
 
-           # Force UI update
-           self.async_write_ha_state()
+               # Force UI update
+               self.async_write_ha_state()
                
        except Exception as e:
            _LOGGER.error("Error updating vacation time: %s", e)

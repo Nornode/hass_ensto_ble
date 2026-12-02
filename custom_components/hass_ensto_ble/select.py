@@ -10,8 +10,8 @@ from homeassistant.helpers import device_registry as dr
 
 from .base_entity import EnstoCoordinatorEntity, EnstoConfigEntity
 from .const import (
-    FLOOR_SENSOR_CONFIG, MODE_MAP, SUPPORTED_MODES_ECO16, SUPPORTED_MODES_ELTE6,
-    EXTERNAL_CONTROL_MODES,
+    FLOOR_SENSOR_CONFIG, MODE_MAP, SUPPORTED_MODES_ECO10, SUPPORTED_MODES_ECO16,
+    SUPPORTED_MODES_ELTE6, EXTERNAL_CONTROL_MODES,
 )
 
 from . import EnstoConfigEntry
@@ -35,7 +35,7 @@ async def async_setup_entry(
     selects = [EnstoHeatingModeSelect(coordinator, manager)]
     
     model = manager.model_number if manager.model_number else ""
-    if "ECO16" in model:
+    if "ECO16" in model or "ECO10" in model:
         selects.append(EnstoFloorSensorSelect(manager))
     
     if manager.supports_external_control():
@@ -66,6 +66,8 @@ class EnstoHeatingModeSelect(EnstoCoordinatorEntity, SelectEntity):
             model = self._manager.model_number if self._manager.model_number else ""
             if "ELTE6" in model:
                 allowed_numbers = SUPPORTED_MODES_ELTE6
+            elif "ECO10" in model:
+                allowed_numbers = SUPPORTED_MODES_ECO10
             else:
                 allowed_numbers = SUPPORTED_MODES_ECO16
 
@@ -75,12 +77,14 @@ class EnstoHeatingModeSelect(EnstoCoordinatorEntity, SelectEntity):
     async def async_select_option(self, option: str) -> None:
         """Change heating mode on the device."""
         mode_number = next(num for num, name in MODE_MAP.items() if name == option)
-        success = await self._manager.write_heating_mode(mode_number)
+        async with self._coordinator_lock():
+            success = await self._manager.write_heating_mode(mode_number)
+            if success:
+                if self.coordinator.data:
+                    self.coordinator.data["heating_mode"] = option
+                self._manager.config_data["heating_mode"] = {"mode_number": mode_number, "mode_name": option}
+                self.async_write_ha_state()
         if success:
-            if self.coordinator.data:
-                self.coordinator.data["heating_mode"] = option
-            self._manager.config_data["heating_mode"] = {"mode_number": mode_number, "mode_name": option}
-            self.async_write_ha_state()
             await self.coordinator.async_request_refresh()
 
 class EnstoFloorSensorSelect(EnstoConfigEntity, SelectEntity):
@@ -111,14 +115,15 @@ class EnstoFloorSensorSelect(EnstoConfigEntity, SelectEntity):
         """Change floor sensor type."""
         try:
             if option in FLOOR_SENSOR_CONFIG:
-                success = await self._manager.write_floor_sensor_config(FLOOR_SENSOR_CONFIG[option])
-                if success:
-                    self._manager.config_data["floor_sensor_type"] = {
-                        "sensor_type": FLOOR_SENSOR_CONFIG[option]["sensor_type"]
-                    }
-                    self.async_write_ha_state()
-                    if self._manager.coordinator:
-                        await self._manager.coordinator.async_request_refresh()
+                async with self._coordinator_lock():
+                    success = await self._manager.write_floor_sensor_config(FLOOR_SENSOR_CONFIG[option])
+                    if success:
+                        self._manager.config_data["floor_sensor_type"] = {
+                            "sensor_type": FLOOR_SENSOR_CONFIG[option]["sensor_type"]
+                        }
+                        self.async_write_ha_state()
+                if success and self._manager.coordinator:
+                    await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Error setting floor sensor type: %s", e)
 
@@ -148,22 +153,23 @@ class EnstoExternalControlModeSelect(EnstoConfigEntity, SelectEntity):
     async def async_select_option(self, option: str) -> None:
         """Change external control mode."""
         try:
-            current = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
-            if current:
-                mode = next(
-                    num for num, name in EXTERNAL_CONTROL_MODES.items() 
-                    if name == option
-                )
-                await self._manager.write_force_control(
-                    mode=mode,
-                    temperature=current.get('temperature', 20.0),
-                    temperature_offset=current.get('temperature_offset', 0.0)
-                )
-                current["mode"] = mode
-                current["mode_name"] = option
-                self._manager.config_data["force_control"] = current
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                current = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
+                if current:
+                    mode = next(
+                        num for num, name in EXTERNAL_CONTROL_MODES.items()
+                        if name == option
+                    )
+                    await self._manager.write_force_control(
+                        mode=mode,
+                        temperature=current.get('temperature', 20.0),
+                        temperature_offset=current.get('temperature_offset', 0.0)
+                    )
+                    current["mode"] = mode
+                    current["mode_name"] = option
+                    self._manager.config_data["force_control"] = current
+                    self.async_write_ha_state()
+            if current and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set external control mode: %s", e)

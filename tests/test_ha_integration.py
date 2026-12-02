@@ -196,3 +196,47 @@ async def test_datetime_sensor_dispatcher_update_thread_safe(
         dt_state = hass.states.get(dt_entity_id)
         assert dt_state is not None
         assert dt_state.state not in ("unknown", "unavailable")
+
+
+async def test_eco10_entities_and_modes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_ble_client: MagicMock,
+) -> None:
+    """Test ECO10 thermostats get floor sensor/area, Floor+Power modes, and no room calibration."""
+    mock_config_entry.add_to_hass(hass)
+
+    async def fake_ensure_connection_eco10(self, force: bool = False):
+        self.client = mock_ble_client
+        self._authenticated = True
+        self.model_number = "ECO10BT"
+        self.device_name = "Floor Thermostat"
+        self.connected_at = None
+
+    patches = _patch_manager_for_setup(mock_ble_client)
+    with (
+        patches[0],
+        patch.object(EnstoThermostatManager, "ensure_connection", new=fake_ensure_connection_eco10),
+        patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8], patches[9],
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    entity_reg = er.async_get(hass)
+    mac_id = "aa:bb:cc:dd:ee:ff"
+
+    # Floor sensor type & floor area present
+    assert entity_reg.async_get_entity_id("select", DOMAIN, f"{mac_id}_floor_sensor_select") is not None
+    assert entity_reg.async_get_entity_id("number", DOMAIN, f"{mac_id}_floor_area") is not None
+
+    # Room calibration and ECO16-only floor limits omitted
+    assert entity_reg.async_get_entity_id("number", DOMAIN, f"{mac_id}_room_sensor_calibration") is None
+    assert entity_reg.async_get_entity_id("number", DOMAIN, f"{mac_id}_floor_limit_low") is None
+    assert entity_reg.async_get_entity_id("number", DOMAIN, f"{mac_id}_floor_limit_high") is None
+
+    # Heating mode options are Floor and Power only
+    mode_entity_id = entity_reg.async_get_entity_id("select", DOMAIN, f"{mac_id}_heating_mode_select")
+    assert mode_entity_id is not None
+    mode_state = hass.states.get(mode_entity_id)
+    assert mode_state is not None
+    assert mode_state.attributes["options"] == ["Floor", "Power"]
