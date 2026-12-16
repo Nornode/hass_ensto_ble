@@ -26,7 +26,26 @@ class EnstoBaseEntity(Entity):
     @property
     def available(self) -> bool:
         """Return True if device is available and data is fresh."""
+        coordinator = getattr(self._manager, "coordinator", None)
+        if coordinator is not None and not coordinator.last_update_success:
+            return False
         return getattr(self._manager, "available", True)
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to connection state and coordinator updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"ensto_connection_state_{self._manager.mac_address}",
+                self.async_write_ha_state,
+            )
+        )
+        coordinator = getattr(self._manager, "coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "async_add_listener"):
+            self.async_on_remove(
+                coordinator.async_add_listener(self.async_write_ha_state)
+            )
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -94,7 +113,8 @@ class EnstoConfigEntity(EnstoBaseEntity):
     _attr_should_poll = False
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to config cache updates."""
+        """Subscribe to config cache and connection updates."""
+        await super().async_added_to_hass()
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,

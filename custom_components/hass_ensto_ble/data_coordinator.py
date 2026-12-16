@@ -20,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 CONNECT_SETTLE_SECONDS = 3
 CONFIG_REFRESH_INTERVAL = 3600  # 60 minutes
 CLOCK_SYNC_INTERVAL = 14400    # 4 hours
+HISTORY_READ_DELAY = timedelta(minutes=5)
 
 
 def _utc_offsets() -> tuple[int, int]:
@@ -65,9 +66,11 @@ class EnstoDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         # written by an action.
         self.lock = asyncio.Lock()
         self._last_config_refresh: Optional[float] = None
+        self._config_refreshed_at: Optional[float] = None
         self._last_clock_sync: Optional[float] = None
         self._time_zone_checked_at: Optional[float] = None
         self._dst_off_warned = False
+        self._history_hour: Optional[datetime] = None
 
     async def _async_update_data(self) -> dict:
         """Fetch data from the Ensto BLE thermostat."""
@@ -102,17 +105,43 @@ class EnstoDataUpdateCoordinator(DataUpdateCoordinator[dict]):
             raise UpdateFailed(f"Failed to parse real-time data for {self.manager.mac_address}")
 
         now_mono = time.monotonic()
+        previous = self.data or {}
+        if "power_consumption" in previous:
+            data["power_consumption"] = previous["power_consumption"]
+        if "monitoring_data" in previous:
+            data["monitoring_data"] = previous["monitoring_data"]
 
         # Check if slow config refresh is due (on connect or every 60 min)
         if (
             self._last_config_refresh is None
+            or self.manager.connected_at != self._config_refreshed_at
             or now_mono - self._last_config_refresh > CONFIG_REFRESH_INTERVAL
         ):
             try:
                 await self.manager.async_refresh_config_cache()
                 self._last_config_refresh = now_mono
+                self._config_refreshed_at = self.manager.connected_at
             except Exception as e:
                 _LOGGER.warning("Error during config refresh for %s: %s", self.manager.mac_address, e)
+
+        # Read power consumption measurements (24h history + current ratio)
+        try:
+            power_data = await self.manager.read_power_consumption()
+            if power_data and power_data.get("measurements"):
+                data["power_consumption"] = power_data
+        except Exception as e:
+            _LOGGER.debug("Error reading power consumption for %s: %s", self.manager.mac_address, e)
+
+        # Read monitoring data (7 days + 12 months + temperature history) once per hour
+        history_hour = (dt_util.now() - HISTORY_READ_DELAY).replace(minute=0, second=0, microsecond=0)
+        if history_hour != self._history_hour:
+            try:
+                monitoring_data = await self.manager.read_monitoring_data()
+                if monitoring_data:
+                    data["monitoring_data"] = monitoring_data
+                    self._history_hour = history_hour
+            except Exception as e:
+                _LOGGER.debug("Error reading monitoring data for %s: %s", self.manager.mac_address, e)
 
         # Check time zone offset once per connection
         if self.manager.connected_at != self._time_zone_checked_at:

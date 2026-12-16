@@ -124,9 +124,24 @@ async def test_coordinator_failure_marks_entities_unavailable_except_connectivit
         target_entity_id = entity_reg.async_get_entity_id(
             "sensor", DOMAIN, "aa:bb:cc:dd:ee:ff_target_temp"
         )
+        cal_switch_id = entity_reg.async_get_entity_id(
+            "switch", DOMAIN, "aa:bb:cc:dd:ee:ff_calendar_mode_switch"
+        )
+        boost_dur_id = entity_reg.async_get_entity_id(
+            "number", DOMAIN, "aa:bb:cc:dd:ee:ff_boost_duration"
+        )
+        dt_entity_id = entity_reg.async_get_entity_id(
+            "sensor", DOMAIN, "aa:bb:cc:dd:ee:ff_datetime"
+        )
         assert conn_entity_id is not None
         assert target_entity_id is not None
+        assert cal_switch_id is not None
+        assert boost_dur_id is not None
+        assert dt_entity_id is not None
         assert hass.states.get(target_entity_id).state == "21.5"
+        assert hass.states.get(cal_switch_id).state != STATE_UNAVAILABLE
+        assert hass.states.get(boost_dur_id).state != STATE_UNAVAILABLE
+        assert hass.states.get(dt_entity_id).state != STATE_UNAVAILABLE
 
         # Simulate BLE read failure on next coordinator refresh
         with patch.object(EnstoThermostatManager, "_ble_read_split", new=AsyncMock(return_value=None)):
@@ -134,6 +149,9 @@ async def test_coordinator_failure_marks_entities_unavailable_except_connectivit
             await hass.async_block_till_done()
 
         assert hass.states.get(target_entity_id).state == STATE_UNAVAILABLE
+        assert hass.states.get(cal_switch_id).state == STATE_UNAVAILABLE
+        assert hass.states.get(boost_dur_id).state == STATE_UNAVAILABLE
+        assert hass.states.get(dt_entity_id).state == STATE_UNAVAILABLE
         conn_state = hass.states.get(conn_entity_id)
         assert conn_state is not None
         assert conn_state.state == STATE_OFF

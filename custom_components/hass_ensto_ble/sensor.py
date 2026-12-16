@@ -74,7 +74,7 @@ async def async_setup_entry(
             EnstoNumberSensor(coordinator, manager, "boost_remaining"),
             EnstoNumberSensor(coordinator, manager, "alarm"),
             EnstoDateTimeSensor(manager),
-            EnstoPowerConsumptionSensor(manager),
+            EnstoPowerConsumptionSensor(coordinator, manager),
             EnstoNameSensor(manager),
             EnstoCurrentPowerSensor(coordinator, manager),
             EnstoEnergySensor(manager),
@@ -223,60 +223,57 @@ class EnstoDateTimeSensor(EnstoConfigEntity, SensorEntity):
         """Format local time string for state."""
         self._attr_native_value = dt_util.as_local(dt_util.utcnow()).strftime("%-d.%-m.%Y %-H:%M")
 
-class EnstoPowerConsumptionSensor(EnstoBaseEntity, SensorEntity):
+class EnstoPowerConsumptionSensor(EnstoCoordinatorEntity, SensorEntity):
     """Sensor for monitoring power consumption."""
 
-    def __init__(self, manager):
+    def __init__(self, coordinator, manager):
         """Initialize the sensor."""
-        super().__init__(manager)
+        super().__init__(coordinator, manager)
         self._attr_name = "Power usage"
         self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_power_usage"
         self._attr_native_unit_of_measurement = "%"
         self._attr_device_class = SensorDeviceClass.POWER_FACTOR
         self._attr_state_class = SensorStateClass.MEASUREMENT
-        self._attr_native_value = None
-        self._attr_extra_state_attributes = {
+
+    @property
+    def native_value(self):
+        """Return latest power usage ratio from coordinator data."""
+        if not self.coordinator.data:
+            return None
+        pc = self.coordinator.data.get("power_consumption")
+        if pc and pc.get("measurements"):
+            return pc["measurements"][0]["ratio"]
+        return None
+
+    @property
+    def extra_state_attributes(self):
+        """Return power and temperature history attributes from coordinator data."""
+        attrs = {
             "last_24h": [],
             "last_7_days": [],
             "last_12_months": [],
-            "temperature_history": []
+            "temperature_history": [],
         }
-        self._history_hour = None
-        self._attr_should_poll = False
+        if not self.coordinator.data:
+            return attrs
 
-    async def async_added_to_hass(self) -> None:
-        """Fetch initial history on load."""
-        await super().async_added_to_hass()
-        # Trigger background read for power history
-        self.hass.async_create_task(self.async_update_history())
+        pc = self.coordinator.data.get("power_consumption")
+        if pc and pc.get("measurements"):
+            attrs["last_24h"] = [
+                {
+                    "time": m["timestamp"].isoformat(),
+                    "ratio": m["ratio"],
+                }
+                for m in pc["measurements"]
+            ]
 
-    async def async_update_history(self) -> None:
-        """Fetch power consumption history when called."""
-        try:
-            result = await self._manager.read_power_consumption()
-            if result and result.get('measurements'):
-                current = result['measurements'][0]
-                self._attr_native_value = current['ratio']
-                self._attr_extra_state_attributes["last_24h"] = [
-                    {
-                        "time": m['timestamp'].isoformat(),
-                        "ratio": m['ratio']
-                    }
-                    for m in result['measurements']
-                ]
+        md = self.coordinator.data.get("monitoring_data")
+        if md:
+            attrs["last_7_days"] = md.get("daily_power", [])
+            attrs["last_12_months"] = md.get("monthly_power", [])
+            attrs["temperature_history"] = md.get("temperature_history", [])
 
-            history_hour = (dt_util.now() - HISTORY_READ_DELAY).replace(minute=0, second=0, microsecond=0)
-            if history_hour != self._history_hour:
-                monitoring_data = await self._manager.read_monitoring_data()
-                if monitoring_data:
-                    self._history_hour = history_hour
-                    self._attr_extra_state_attributes["last_7_days"] = monitoring_data['daily_power']
-                    self._attr_extra_state_attributes["last_12_months"] = monitoring_data['monthly_power']
-                    self._attr_extra_state_attributes["temperature_history"] = monitoring_data['temperature_history']
-
-            self.async_write_ha_state()
-        except Exception as e:
-            _LOGGER.error("Error updating power consumption sensor: %s", e)
+        return attrs
 
 class EnstoNameSensor(EnstoBaseEntity, SensorEntity):
     """Name sensor for Ensto thermostat."""
@@ -288,8 +285,12 @@ class EnstoNameSensor(EnstoBaseEntity, SensorEntity):
         self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_name"
         self._attr_device_class = "name"
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
-        self._attr_native_value = self._manager.device_name
         self._attr_should_poll = False
+
+    @property
+    def native_value(self):
+        """Return the device name."""
+        return self._manager.device_name
 
 class EnstoCurrentPowerSensor(EnstoCoordinatorEntity, SensorEntity):
     """Current power consumption sensor showing real-time heating power usage."""

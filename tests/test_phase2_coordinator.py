@@ -162,5 +162,54 @@ class TestPhase2Coordinator(unittest.IsolatedAsyncioTestCase):
         )
         self.coordinator.async_request_refresh.assert_awaited_once()
 
+    async def test_async_refresh_config_cache_populates_all_entities(self):
+        """Test async_refresh_config_cache calls real manager methods and populates entities."""
+        from datetime import datetime, timezone
+        from custom_components.hass_ensto_ble.switch import EnstoAdaptiveTempSwitch
+        from custom_components.hass_ensto_ble.number import (
+            EnstoRoomSensorCalibrationNumber,
+            EnstoHeatingPowerNumber,
+            EnstoEnergyUnitPriceNumber,
+            EnstoFloorAreaNumber,
+        )
+        from custom_components.hass_ensto_ble.select import EnstoFloorSensorSelect
+        from custom_components.hass_ensto_ble.datetime import EnstoVacationDateTimeEntity
+
+        self.manager.model_number = "ECO16BT"
+        self.manager.sw_version = "1.14.0;1.0.0;0"
+        self.manager.read_boost = AsyncMock(return_value={"enabled": False, "offset_degrees": 2.0, "offset_percentage": 0, "setpoint_minutes": 60})
+        self.manager.read_heating_mode = AsyncMock(return_value={"mode_number": 3, "mode_name": "Combination"})
+        self.manager.read_adaptive_temp_control = AsyncMock(return_value={"enabled": False})
+        self.manager.read_daylight_saving = AsyncMock(return_value={"enabled": True, "timezone_offset": 120})
+        self.manager.read_room_sensor_calibration = AsyncMock(return_value={"calibration_value": -1.5})
+        self.manager.read_heating_power = AsyncMock(return_value={"heating_power": 1200})
+        self.manager.read_energy_unit = AsyncMock(return_value={"currency_code": 1, "price": 0.18})
+        v_from = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+        v_to = datetime(2026, 7, 10, 10, 0, tzinfo=timezone.utc)
+        self.manager.read_vacation_time = AsyncMock(return_value={"time_from": v_from, "time_to": v_to, "offset_temperature": -3.0, "offset_percentage": 0, "enabled": False})
+        self.manager.read_calendar_mode = AsyncMock(return_value={"enabled": True})
+        self.manager.read_floor_limits = AsyncMock(return_value={"low_value": 15.0, "high_value": 28.0})
+        self.manager.read_floor_sensor_config = AsyncMock(return_value={"sensor_type": 2})
+        self.manager.read_floor_area = AsyncMock(return_value={"floor_area": 14})
+        self.manager.read_force_control = AsyncMock(return_value={"mode": 2, "mode_name": "Off", "temperature": 20.0, "temperature_offset": 0.0})
+
+        await self.manager.async_refresh_config_cache()
+
+        adaptive_sw = EnstoAdaptiveTempSwitch(self.manager)
+        calib_num = EnstoRoomSensorCalibrationNumber(self.manager)
+        power_num = EnstoHeatingPowerNumber(self.manager)
+        price_num = EnstoEnergyUnitPriceNumber(self.manager, 1)
+        area_num = EnstoFloorAreaNumber(self.manager)
+        floor_sel = EnstoFloorSensorSelect(self.manager)
+        vac_start = EnstoVacationDateTimeEntity(self.manager, "start")
+
+        self.assertFalse(adaptive_sw.is_on)
+        self.assertEqual(calib_num.native_value, -1.5)
+        self.assertEqual(power_num.native_value, 1200)
+        self.assertEqual(price_num.native_value, 0.18)
+        self.assertEqual(area_num.native_value, 14)
+        self.assertEqual(floor_sel.current_option, "10 kΩ")
+        self.assertEqual(vac_start.native_value, v_from)
+
 if __name__ == "__main__":
     unittest.main()

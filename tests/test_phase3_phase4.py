@@ -79,6 +79,33 @@ class TestPhase3ConnectionAndPhase4Semantics(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.manager._reconnect_backoff_until, 0.0)
             self.assertTrue(self.manager._authenticated)
 
+    async def test_pair_error_82_does_not_unpair_or_crash(self):
+        """Test pair() error 82 with disconnect does not unpair() or crash with NoneType."""
+        mock_client = MagicMock()
+        mock_client.is_connected = True
+        mock_client.unpair = AsyncMock()
+
+        async def fail_pair_and_disconnect():
+            self.manager._on_disconnected(mock_client)
+            raise Exception("Pairing failed due to error: 82")
+
+        mock_client.pair = AsyncMock(side_effect=fail_pair_and_disconnect)
+        mock_device = MagicMock()
+
+        with patch("homeassistant.components.bluetooth.async_ble_device_from_address", return_value=mock_device), \
+             patch("homeassistant.components.bluetooth.async_scanner_devices_by_address", return_value=[]), \
+             patch("custom_components.hass_ensto_ble.ensto_thermostat_manager.establish_connection", AsyncMock(return_value=mock_client)):
+
+            with self.assertRaises(Exception) as ctx:
+                await self.manager.connect()
+
+            self.assertIn("Pairing failed due to error: 82", str(ctx.exception))
+            mock_client.unpair.assert_not_awaited()
+            self.assertIsNone(self.manager.client)
+            self.assertIs(self.manager._stale_client, mock_client)
+            self.assertEqual(self.manager._failed_connect_count, 1)
+            self.assertGreater(self.manager._reconnect_backoff_until, time.monotonic())
+
     async def test_connectivity_binary_sensor(self):
         """Test diagnostic connectivity sensor behavior."""
         sensor = EnstoConnectivityBinarySensor(self.coordinator, self.manager)

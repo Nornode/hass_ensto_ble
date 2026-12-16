@@ -91,19 +91,20 @@ class EnstoBoostDurationNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the boost duration."""
         try:
-            settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
-            if settings:
-                await self._manager.write_boost(
-                    enabled=settings.get("enabled", False),
-                    offset_degrees=settings.get("offset_degrees", 0.0),
-                    offset_percentage=settings.get("offset_percentage", 0),
-                    duration_minutes=int(value)
-                )
-                settings["setpoint_minutes"] = int(value)
-                self._manager.config_data["boost"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
+                if settings:
+                    await self._manager.write_boost(
+                        enabled=settings.get("enabled", False),
+                        offset_degrees=settings.get("offset_degrees", 0.0),
+                        offset_percentage=settings.get("offset_percentage", 0),
+                        duration_minutes=int(value)
+                    )
+                    settings["setpoint_minutes"] = int(value)
+                    self._manager.config_data["boost"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set boost duration: %s", e)
 
@@ -141,19 +142,20 @@ class EnstoBoostOffsetNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the boost temperature offset."""
         try:
-            settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
-            if settings:
-                await self._manager.write_boost(
-                    enabled=settings.get("enabled", False),
-                    offset_degrees=value,
-                    offset_percentage=settings.get("offset_percentage", 0),
-                    duration_minutes=settings.get("setpoint_minutes", 60)
-                )
-                settings["offset_degrees"] = value
-                self._manager.config_data["boost"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
+                if settings:
+                    await self._manager.write_boost(
+                        enabled=settings.get("enabled", False),
+                        offset_degrees=value,
+                        offset_percentage=settings.get("offset_percentage", 0),
+                        duration_minutes=settings.get("setpoint_minutes", 60)
+                    )
+                    settings["offset_degrees"] = value
+                    self._manager.config_data["boost"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set boost temperature offset: %s", e)
 
@@ -190,19 +192,20 @@ class EnstoBoostPowerOffsetNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the boost power offset percentage."""
         try:
-            settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
-            if settings:
-                await self._manager.write_boost(
-                    enabled=settings.get("enabled", False),
-                    offset_degrees=settings.get("offset_degrees", 0.0),
-                    offset_percentage=int(value),
-                    duration_minutes=settings.get("setpoint_minutes", 60)
-                )
-                settings["offset_percentage"] = int(value)
-                self._manager.config_data["boost"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("boost") or await self._manager.read_boost()
+                if settings:
+                    await self._manager.write_boost(
+                        enabled=settings.get("enabled", False),
+                        offset_degrees=settings.get("offset_degrees", 0.0),
+                        offset_percentage=int(value),
+                        duration_minutes=settings.get("setpoint_minutes", 60)
+                    )
+                    settings["offset_percentage"] = int(value)
+                    self._manager.config_data["boost"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set boost power offset: %s", e)
 
@@ -249,18 +252,19 @@ class EnstoFloorLimitNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set new floor limit value."""
         try:
-            limits = self._manager.config_data.get("floor_limits") or await self._manager.read_floor_limits()
-            if limits:
-                if self._limit_type == "low":
-                    await self._manager.write_floor_limits(value, limits['high_value'])
-                    limits['low_value'] = value
-                else:
-                    await self._manager.write_floor_limits(limits['low_value'], value)
-                    limits['high_value'] = value
-                self._manager.config_data["floor_limits"] = limits
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                limits = self._manager.config_data.get("floor_limits") or await self._manager.read_floor_limits()
+                if limits:
+                    if self._limit_type == "low":
+                        await self._manager.write_floor_limits(value, limits['high_value'])
+                        limits['low_value'] = value
+                    else:
+                        await self._manager.write_floor_limits(limits['low_value'], value)
+                        limits['high_value'] = value
+                    self._manager.config_data["floor_limits"] = limits
+                    self.async_write_ha_state()
+            if limits and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set floor temperature limit: %s", e)
 
@@ -286,12 +290,13 @@ class EnstoRoomSensorCalibrationNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update room sensor calibration value."""
         try:
-            success = await self._manager.write_room_sensor_calibration(value)
-            if success:
-                self._manager.config_data["calibration"] = value
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                success = await self._manager.write_room_sensor_calibration(value)
+                if success:
+                    self._manager.config_data["calibration"] = value
+                    self.async_write_ha_state()
+            if success and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set room sensor calibration: %s", e)
 
@@ -320,12 +325,13 @@ class EnstoHeatingPowerNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the heating power value."""
         try:
-            success = await self._manager.write_heating_power(int(value))
-            if success:
-                self._manager.config_data["heating_power"] = {"heating_power": int(value)}
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                success = await self._manager.write_heating_power(int(value))
+                if success:
+                    self._manager.config_data["heating_power"] = {"heating_power": int(value)}
+                    self.async_write_ha_state()
+            if success and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set custom heating power: %s", e)
 
@@ -354,12 +360,13 @@ class EnstoFloorAreaNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the floor area value."""
         try:
-            success = await self._manager.write_floor_area(int(value))
-            if success:
-                self._manager.config_data["floor_area"] = {"floor_area": int(value)}
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                success = await self._manager.write_floor_area(int(value))
+                if success:
+                    self._manager.config_data["floor_area"] = {"floor_area": int(value)}
+                    self.async_write_ha_state()
+            if success and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set custom floor area: %s", e)
 
@@ -389,12 +396,13 @@ class EnstoEnergyUnitPriceNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the energy unit price value."""
         try:
-            success = await self._manager.write_energy_unit(self._currency, value)
-            if success:
-                self._manager.config_data["energy_unit"] = {"currency_code": self._currency, "price": value}
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                success = await self._manager.write_energy_unit(self._currency, value)
+                if success:
+                    self._manager.config_data["energy_unit"] = {"currency_code": self._currency, "price": value}
+                    self.async_write_ha_state()
+            if success and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set energy unit price: %s", e)
 
@@ -432,20 +440,21 @@ class EnstoVacationTempOffsetNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the vacation temperature offset value."""
         try:
-            settings = self._manager.config_data.get("vacation_time") or await self._manager.read_vacation_time()
-            if settings:
-                await self._manager.write_vacation_time(
-                    time_from=settings.get("time_from"),
-                    time_to=settings.get("time_to"),
-                    offset_temperature=value,
-                    offset_percentage=settings.get("offset_percentage", 0),
-                    enabled=settings.get("enabled", False)
-                )
-                settings["offset_temperature"] = value
-                self._manager.config_data["vacation_time"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("vacation_time") or await self._manager.read_vacation_time()
+                if settings:
+                    await self._manager.write_vacation_time(
+                        time_from=settings.get("time_from"),
+                        time_to=settings.get("time_to"),
+                        offset_temperature=value,
+                        offset_percentage=settings.get("offset_percentage", 0),
+                        enabled=settings.get("enabled", False)
+                    )
+                    settings["offset_temperature"] = value
+                    self._manager.config_data["vacation_time"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set vacation temperature offset: %s", e)
 
@@ -482,20 +491,21 @@ class EnstoVacationPowerOffsetNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the vacation power offset percentage."""
         try:
-            settings = self._manager.config_data.get("vacation_time") or await self._manager.read_vacation_time()
-            if settings:
-                await self._manager.write_vacation_time(
-                    time_from=settings.get("time_from"),
-                    time_to=settings.get("time_to"),
-                    offset_temperature=settings.get("offset_temperature", 0.0),
-                    offset_percentage=int(value),
-                    enabled=settings.get("enabled", False)
-                )
-                settings["offset_percentage"] = int(value)
-                self._manager.config_data["vacation_time"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("vacation_time") or await self._manager.read_vacation_time()
+                if settings:
+                    await self._manager.write_vacation_time(
+                        time_from=settings.get("time_from"),
+                        time_to=settings.get("time_to"),
+                        offset_temperature=settings.get("offset_temperature", 0.0),
+                        offset_percentage=int(value),
+                        enabled=settings.get("enabled", False)
+                    )
+                    settings["offset_percentage"] = int(value)
+                    self._manager.config_data["vacation_time"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set vacation power offset: %s", e)
 
@@ -533,18 +543,19 @@ class EnstoExternalControlTemperatureNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the external control temperature."""
         try:
-            settings = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
-            if settings:
-                await self._manager.write_force_control(
-                    mode=settings.get("mode", 2),
-                    temperature=value,
-                    temperature_offset=settings.get("temperature_offset", 0.0)
-                )
-                settings["temperature"] = value
-                self._manager.config_data["force_control"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
+                if settings:
+                    await self._manager.write_force_control(
+                        mode=settings.get("mode", 2),
+                        temperature=value,
+                        temperature_offset=settings.get("temperature_offset", 0.0)
+                    )
+                    settings["temperature"] = value
+                    self._manager.config_data["force_control"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set external control temperature: %s", e)
 
@@ -582,17 +593,18 @@ class EnstoExternalControlOffsetNumber(EnstoConfigEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Update the external control temperature offset."""
         try:
-            settings = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
-            if settings:
-                await self._manager.write_force_control(
-                    mode=settings.get("mode", 2),
-                    temperature=settings.get("temperature", 20.0),
-                    temperature_offset=value
-                )
-                settings["temperature_offset"] = value
-                self._manager.config_data["force_control"] = settings
-                self.async_write_ha_state()
-                if self._manager.coordinator:
-                    await self._manager.coordinator.async_request_refresh()
+            async with self._coordinator_lock():
+                settings = self._manager.config_data.get("force_control") or await self._manager.read_force_control()
+                if settings:
+                    await self._manager.write_force_control(
+                        mode=settings.get("mode", 2),
+                        temperature=settings.get("temperature", 20.0),
+                        temperature_offset=value
+                    )
+                    settings["temperature_offset"] = value
+                    self._manager.config_data["force_control"] = settings
+                    self.async_write_ha_state()
+            if settings and self._manager.coordinator:
+                await self._manager.coordinator.async_request_refresh()
         except Exception as e:
             _LOGGER.error("Failed to set external control offset: %s", e)

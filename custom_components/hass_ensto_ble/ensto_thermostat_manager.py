@@ -131,67 +131,74 @@ class EnstoThermostatManager:
         has_floor_sensor = is_eco16 or "ECO10" in model
         supports_ext = self.supports_external_control()
 
-        try:
-            boost = await self.read_boost()
-            if boost:
-                self.config_data["boost"] = boost
+        async def _safe_read(label: str, coro):
+            if not self.client or not self.client.is_connected:
+                return None
+            try:
+                return await coro
+            except Exception as err:
+                _LOGGER.warning("Error reading %s for %s: %s", label, self.mac_address, err)
+                return None
 
-            h_mode = await self.read_heating_mode()
-            if h_mode is not None:
-                self.config_data["heating_mode"] = h_mode
+        boost = await _safe_read("boost", self.read_boost())
+        if boost:
+            self.config_data["boost"] = boost
 
-            adaptive = await self.read_adaptive_temperature_control()
-            if adaptive is not None:
-                self.config_data["adaptive_temp"] = adaptive
+        h_mode = await _safe_read("heating mode", self.read_heating_mode())
+        if h_mode is not None:
+            self.config_data["heating_mode"] = h_mode
 
-            dst = await self.read_daylight_saving()
-            if dst:
-                self.config_data["daylight_saving"] = dst
+        adaptive = await _safe_read("adaptive temp", self.read_adaptive_temp_control())
+        if adaptive is not None:
+            self.config_data["adaptive_temp"] = adaptive["enabled"]
 
-            calib = await self.read_calibration_value_for_room_temperature()
+        dst = await _safe_read("daylight saving", self.read_daylight_saving())
+        if dst:
+            self.config_data["daylight_saving"] = dst
+
+        if "ECO10" not in model:
+            calib = await _safe_read("room calibration", self.read_room_sensor_calibration())
             if calib is not None:
-                self.config_data["calibration"] = calib
+                self.config_data["calibration"] = calib["calibration_value"]
 
-            h_power = await self.read_heating_power()
-            if h_power:
-                self.config_data["heating_power"] = h_power
+        h_power = await _safe_read("heating power", self.read_heating_power())
+        if h_power:
+            self.config_data["heating_power"] = h_power
 
-            e_unit = await self.read_energy_unit_and_currency()
-            if e_unit:
-                self.config_data["energy_unit"] = e_unit
+        e_unit = await _safe_read("energy unit", self.read_energy_unit())
+        if e_unit:
+            self.config_data["energy_unit"] = e_unit
 
-            vac = await self.read_vacation_time()
-            if vac:
-                self.config_data["vacation_time"] = vac
+        vac = await _safe_read("vacation time", self.read_vacation_time())
+        if vac:
+            self.config_data["vacation_time"] = vac
 
-            cal_mode = await self.read_calendar_mode()
-            if cal_mode is not None:
-                self.config_data["calendar_mode"] = cal_mode
+        cal_mode = await _safe_read("calendar mode", self.read_calendar_mode())
+        if cal_mode is not None:
+            self.config_data["calendar_mode"] = cal_mode
 
-            if is_eco16:
-                fl = await self.read_floor_limits()
-                if fl:
-                    self.config_data["floor_limits"] = fl
+        if is_eco16:
+            fl = await _safe_read("floor limits", self.read_floor_limits())
+            if fl:
+                self.config_data["floor_limits"] = fl
 
-            if has_floor_sensor:
-                fs = await self.read_floor_sensor_type()
-                if fs:
-                    self.config_data["floor_sensor_type"] = fs
+        if has_floor_sensor:
+            fs = await _safe_read("floor sensor config", self.read_floor_sensor_config())
+            if fs:
+                self.config_data["floor_sensor_type"] = fs
 
-                fa = await self.read_floor_area()
-                if fa:
-                    self.config_data["floor_area"] = fa
+            fa = await _safe_read("floor area", self.read_floor_area())
+            if fa:
+                self.config_data["floor_area"] = fa
 
-            if supports_ext:
-                fc = await self.read_force_control()
-                if fc:
-                    self.config_data["force_control"] = fc
+        if supports_ext:
+            fc = await _safe_read("force control", self.read_force_control())
+            if fc:
+                self.config_data["force_control"] = fc
 
-            from homeassistant.helpers.dispatcher import async_dispatcher_send
-            async_dispatcher_send(self.hass, f"ensto_config_updated_{self.mac_address}")
-            _LOGGER.debug("Configuration cache refreshed for %s", self.mac_address)
-        except Exception as e:
-            _LOGGER.warning("Error refreshing configuration cache for %s: %s", self.mac_address, e)
+        from homeassistant.helpers.dispatcher import async_dispatcher_send
+        async_dispatcher_send(self.hass, f"ensto_config_updated_{self.mac_address}")
+        _LOGGER.debug("Configuration cache refreshed for %s", self.mac_address)
 
     def supports_external_control(self) -> bool:
         """Check if firmware supports external control (1.14+)."""
@@ -227,6 +234,64 @@ class EnstoThermostatManager:
         finally:
             self.client = None
 
+    def _select_ble_device(self, log_adapter=None):
+        """Find the best BLEDevice for this thermostat, honoring adapter_source."""
+        from homeassistant.components.bluetooth import async_scanner_devices_by_address
+        devices_iter = async_scanner_devices_by_address(self.hass, self.mac_address, connectable=True)
+        devices_list = list(devices_iter) if devices_iter else []
+
+        device = None
+        if devices_list:
+            if log_adapter:
+                log_adapter("Found %d adapters for %s:", len(devices_list), self.mac_address)
+                for d in devices_list:
+                    rssi = getattr(d.advertisement, 'rssi', 'unknown') if hasattr(d, 'advertisement') else 'unknown'
+                    details = getattr(d.ble_device, 'details', None)
+                    if isinstance(details, dict):
+                        src = details.get('source', details.get('path', str(details)))
+                    else:
+                        src = getattr(details, 'source', str(type(details)))
+                    log_adapter(" - Available Adapter: %s (RSSI: %s)", src, rssi)
+
+            # Sort devices by RSSI (highest/best signal first)
+            devices_list.sort(key=lambda d: getattr(d.advertisement, 'rssi', -100) if hasattr(d, 'advertisement') else -100, reverse=True)
+
+            if getattr(self, 'adapter_source', 'auto') != 'auto':
+                fallback_active = getattr(self, '_fallback_active_until', 0) > time.monotonic()
+
+                if fallback_active:
+                    if log_adapter:
+                        _LOGGER.warning("Preferred adapter %s is in fallback mode. Auto-selecting best RSSI adapter.", self.adapter_source)
+                else:
+                    for d in devices_list:
+                        details = getattr(d.ble_device, 'details', None)
+                        if isinstance(details, dict):
+                            src = details.get('source', details.get('path', str(details)))
+                        else:
+                            src = getattr(details, 'source', str(type(details)))
+                        if src == self.adapter_source:
+                            device = d.ble_device
+                            if log_adapter:
+                                log_adapter("Forced Bluetooth adapter %s for %s based on user config", src, self.mac_address)
+                            break
+
+            if not device:
+                device = devices_list[0].ble_device
+                if log_adapter:
+                    best_rssi = getattr(devices_list[0].advertisement, 'rssi', 'unknown') if hasattr(devices_list[0], 'advertisement') else 'unknown'
+                    log_adapter("Selected best available adapter for %s based on RSSI (%s dBm)", self.mac_address, best_rssi)
+
+        if not device:
+            device = (
+                bluetooth.async_ble_device_from_address(self.hass, self.mac_address, connectable=True)
+                or bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+            )
+            if device and log_adapter:
+                adapter_source = getattr(device.details, 'source', str(type(device.details))) if hasattr(device, 'details') else "Unknown"
+                log_adapter("Fallback selected Bluetooth adapter for %s is: %s", self.mac_address, adapter_source)
+
+        return device
+
     async def connect(self) -> None:
         """Establish connection to the device."""
         if await self._connect_lock.acquire():
@@ -238,56 +303,9 @@ class EnstoThermostatManager:
                 await self._disconnect_stale_client()
 
                 _LOGGER.debug("Finding device %s", self.mac_address)
-                
-                # Get all available adapters that can see this device
-                from homeassistant.components.bluetooth import async_scanner_devices_by_address
-                devices_iter = async_scanner_devices_by_address(self.hass, self.mac_address, connectable=True)
-                devices_list = list(devices_iter) if devices_iter else []
-                
-                device = None
                 log_adapter = _LOGGER.info if not self._has_connected_once else _LOGGER.debug
-                if devices_list:
-                    log_adapter("Found %d adapters for %s:", len(devices_list), self.mac_address)
-                    for d in devices_list:
-                        rssi = getattr(d.advertisement, 'rssi', 'unknown') if hasattr(d, 'advertisement') else 'unknown'
-                        details = getattr(d.ble_device, 'details', None)
-                        if isinstance(details, dict):
-                            src = details.get('source', details.get('path', str(details)))
-                        else:
-                            src = getattr(details, 'source', str(type(details)))
-                        log_adapter(" - Available Adapter: %s (RSSI: %s)", src, rssi)
-                        
-                    # Sort devices by RSSI (highest/best signal first)
-                    devices_list.sort(key=lambda d: getattr(d.advertisement, 'rssi', -100) if hasattr(d, 'advertisement') else -100, reverse=True)
-                    
-                    if getattr(self, 'adapter_source', 'auto') != 'auto':
-                        fallback_active = getattr(self, '_fallback_active_until', 0) > time.monotonic()
-                        
-                        if fallback_active:
-                            _LOGGER.warning("Preferred adapter %s is in fallback mode. Auto-selecting best RSSI adapter.", self.adapter_source)
-                        else:
-                            for d in devices_list:
-                                details = getattr(d.ble_device, 'details', None)
-                                if isinstance(details, dict):
-                                    src = details.get('source', details.get('path', str(details)))
-                                else:
-                                    src = getattr(details, 'source', str(type(details)))
-                                if src == self.adapter_source:
-                                    device = d.ble_device
-                                    log_adapter("Forced Bluetooth adapter %s for %s based on user config", src, self.mac_address)
-                                    break
-                    
-                    if not device:
-                        device = devices_list[0].ble_device
-                        best_rssi = getattr(devices_list[0].advertisement, 'rssi', 'unknown') if hasattr(devices_list[0], 'advertisement') else 'unknown'
-                        log_adapter("Selected best available adapter for %s based on RSSI (%s dBm)", self.mac_address, best_rssi)
+                device = self._select_ble_device(log_adapter=log_adapter)
 
-                if not device:
-                    device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
-                    if device:
-                        adapter_source = getattr(device.details, 'source', str(type(device.details))) if hasattr(device, 'details') else "Unknown"
-                        log_adapter("Fallback selected Bluetooth adapter for %s is: %s", self.mac_address, adapter_source)
-                
                 if not device:
                     if getattr(self, 'adapter_source', 'auto') != 'auto':
                         self._fallback_active_until = time.monotonic() + 600
@@ -297,12 +315,6 @@ class EnstoThermostatManager:
                 # Block _ble_read/_ble_write until the new connection is authenticated
                 self._authenticated = False
 
-                def _get_ble_device():
-                    return (
-                        bluetooth.async_ble_device_from_address(self.hass, self.mac_address, connectable=True)
-                        or bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
-                    )
-
                 # Use bleak-retry-connector
                 _LOGGER.debug("Device [%s]: establishing connection", self.mac_address)
                 self.client = await establish_connection(
@@ -310,33 +322,15 @@ class EnstoThermostatManager:
                     device,
                     self.mac_address,
                     disconnected_callback=self._on_disconnected,
-                    ble_device_callback=_get_ble_device,
+                    ble_device_callback=self._select_ble_device,
                 )
                 _LOGGER.debug("Device [%s]: connection established", self.mac_address)
 
-                # always pair to set encryption with unpair fallback on auth/pairing failure
+                # always pair to set encryption (matching upstream v0.6.2; avoid unpair()
+                # which drops the proxy bond and triggers pairing loops)
                 _LOGGER.debug("Pairing with device %s", self.mac_address)
-                try:
-                    await self.client.pair()
-                    _LOGGER.debug("Paired device %s", self.mac_address)
-                except Exception as e:
-                    err_msg = str(e)
-                    if any(x in err_msg for x in ("Authentication", "AuthenticationFailed", "error: 82", "Pairing failed")):
-                        _LOGGER.warning("Pairing/auth failed (%s). Attempting unpair and retry...", e)
-                        try:
-                            if self.client and self.client.is_connected:
-                                await self.client.unpair()
-                                await asyncio.sleep(2)
-                                await self.client.pair()
-                                _LOGGER.debug("Successfully paired after unpairing: %s", self.mac_address)
-                            else:
-                                _LOGGER.warning("Cannot unpair %s: client is not connected", self.mac_address)
-                                raise e
-                        except Exception as unpair_e:
-                            _LOGGER.error("Failed to unpair/repair: %s", unpair_e)
-                            raise e
-                    else:
-                        raise e
+                await self.client.pair()
+                _LOGGER.debug("Paired device %s", self.mac_address)
 
                 # Check storage first
                 stored_id = await self.read_device_info()
@@ -401,6 +395,9 @@ class EnstoThermostatManager:
         _LOGGER.debug("Device %s disconnected", self.mac_address)
         self._authenticated = False
         self._drop_client(client)
+        if self.hass is not None:
+            from homeassistant.helpers.dispatcher import async_dispatcher_send
+            async_dispatcher_send(self.hass, f"ensto_connection_state_{self.mac_address}")
 
     async def ensure_connection(self, force: bool = False) -> None:
         """Ensure that we have a connection to the device.
