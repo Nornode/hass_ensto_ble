@@ -1,6 +1,7 @@
 """Support for Ensto BLE devices."""
 import logging
 import asyncio
+import random
 import time
 from typing import Optional
 from bleak import BleakClient
@@ -83,6 +84,9 @@ class EnstoThermostatManager:
         self._stale_client: Optional[BleakClient] = None
         # Monotonic time of the last failed clock sync, None after a success
         self._clock_sync_failed_at: Optional[float] = None
+        # Reconnect backoff state after failed connection attempts
+        self._failed_connect_count: int = 0
+        self._reconnect_backoff_until: float = 0.0
 
     def supports_external_control(self) -> bool:
         """Check if firmware supports external control (1.14+)."""
@@ -123,6 +127,19 @@ class EnstoThermostatManager:
         finally:
             self.client = None
 
+    def _get_ble_device(self):
+        """Return the best connectable BLEDevice for this thermostat."""
+        return (
+            bluetooth.async_ble_device_from_address(self.hass, self.mac_address, connectable=True)
+            or bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+        )
+
+    def _on_disconnected(self, client: BleakClient) -> None:
+        """Handle unexpected disconnection events from bleak or a Bluetooth proxy."""
+        _LOGGER.debug("Device %s disconnected", self.mac_address)
+        self._authenticated = False
+        self._drop_client(client)
+
     async def connect(self) -> None:
         """Establish connection to the device."""
         if await self._connect_lock.acquire():
@@ -134,16 +151,22 @@ class EnstoThermostatManager:
                 await self._disconnect_stale_client()
 
                 _LOGGER.debug("Finding device %s", self.mac_address)
-                device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+                device = self._get_ble_device()
                 if not device:
                     raise Exception(f"Device {self.mac_address} not found")
 
                 # Block _ble_read/_ble_write until the new connection is authenticated
                 self._authenticated = False
 
-                # Use bleak-retry-connector
+                # Use bleak-retry-connector with native proxy/adapter failover and disconnect callback
                 _LOGGER.debug("Device [%s]: establishing connection", self.mac_address)
-                self.client = await establish_connection(BleakClientWithServiceCache, device, self.mac_address)
+                self.client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    device,
+                    self.mac_address,
+                    disconnected_callback=self._on_disconnected,
+                    ble_device_callback=self._get_ble_device,
+                )
                 _LOGGER.debug("Device [%s]: connection established", self.mac_address)
 
                 # always pair to set encryption
@@ -187,10 +210,22 @@ class EnstoThermostatManager:
                 
                 _LOGGER.info("Successfully verified Factory Reset ID and read model number")
                 self.connected_at = time.monotonic()
+                self._failed_connect_count = 0
+                self._reconnect_backoff_until = 0.0
 
             except Exception as e:
+                self._failed_connect_count += 1
+                base_backoff = min(120.0, 5.0 * (2 ** min(self._failed_connect_count - 1, 5)))
+                jitter = random.uniform(0, 5.0)
+                self._reconnect_backoff_until = time.monotonic() + base_backoff + jitter
                 # The caller reports the error: setup retry, coordinator or config flow
-                _LOGGER.debug("Failed to connect to %s: %s", self.mac_address, e)
+                _LOGGER.debug(
+                    "Failed to connect to %s: %s (attempt %d, backing off %.1fs)",
+                    self.mac_address,
+                    e,
+                    self._failed_connect_count,
+                    base_backoff + jitter,
+                )
                 if self.client is not None:
                     self._stale_client = self.client
                 self.client = None
@@ -200,10 +235,24 @@ class EnstoThermostatManager:
         else:
             raise Exception("Already connecting")
 
-    async def ensure_connection(self) -> None:
-        """Ensure that we have a connection to the device."""
-        if not self.client or not self.client.is_connected:
-            await self.connect()
+    async def ensure_connection(self, force: bool = False) -> None:
+        """Ensure that we have a connection to the device.
+
+        Args:
+            force: If True, bypass any active reconnect backoff cooldown.
+        """
+        if self.is_connected:
+            return
+
+        now = time.monotonic()
+        if not force and now < self._reconnect_backoff_until:
+            wait_sec = self._reconnect_backoff_until - now
+            raise EnstoNotConnectedError(
+                f"Connection backoff active for {self.mac_address} "
+                f"({wait_sec:.1f}s remaining, {self._failed_connect_count} consecutive failures)"
+            )
+
+        await self.connect()
 
     async def _ble_read(self, uuid: str, label: str = "") -> bytes:
         """Read a single GATT characteristic under the GATT lock.
