@@ -23,3 +23,6 @@ ENV/
 # Local development scripts and scratch files
 scripts/
 *.local.*
+
+# Unreleased third-party documentation
+docs/ENSTO_THERMOSTAT_DEVELOPER_GUIDE.md

@@ -1,22 +1,19 @@
 set_device_time:
   name: Set device time
-  description: Set Ensto device time to match Home Assistant time
+  description: Synchronize the thermostat's UTC clock and standard timezone offset with Home Assistant.
   target:
+    device:
+      integration: hass_ensto_ble
     entity:
       integration: hass_ensto_ble
-      domain: sensor
 
 get_calendar_day:
-  name: Get calendar day
-  description: Read calendar programs for a specific day
+  name: Get schedule day
+  description: Read the 6 schedule offset slots for a specific day of the week (1=Monday .. 7=Sunday).
+  target:
+    device:
+      integration: hass_ensto_ble
   fields:
-    target:
-      name: Target
-      description: Target device
-      required: true
-      selector:
-        device:
-          integration: hass_ensto_ble
     day:
       name: Day
       description: Day of week (1=Monday, 7=Sunday)
@@ -29,16 +26,12 @@ get_calendar_day:
           mode: box
 
 set_calendar_day:
-  name: Set calendar day
-  description: Write calendar programs for a specific day
+  name: Set schedule day
+  description: Write up to 6 schedule offset slots for a specific day of the week and commit to flash.
+  target:
+    device:
+      integration: hass_ensto_ble
   fields:
-    target:
-      name: Target
-      description: Target device
-      required: true
-      selector:
-        device:
-          integration: hass_ensto_ble
     day:
       name: Day
       description: Day of week (1=Monday, 7=Sunday)
@@ -51,7 +44,48 @@ set_calendar_day:
           mode: box
     programs:
       name: Programs
-      description: List of up to 6 daily programs in YAML format
+      description: List of up to 6 daily schedule slots
       required: true
       selector:
         object:
+
+get_weekly_schedule:
+  name: Get weekly schedule
+  description: Read the schedule name (record 8) and all 7 daily schedules (Monday through Sunday) in one action.
+  target:
+    device:
+      integration: hass_ensto_ble
+
+set_weekly_schedule:
+  name: Set weekly schedule
+  description: Write the schedule name and/or multiple daily schedules, committing once to flash memory.
+  target:
+    device:
+      integration: hass_ensto_ble
+  fields:
+    name:
+      name: Schedule name
+      description: Optional UTF-8 schedule name (up to 59 bytes)
+      required: false
+      selector:
+        text:
+    days:
+      name: Days
+      description: Mapping of day names (monday..sunday) or numbers (1..7) to lists of up to 6 schedule slots
+      required: false
+      selector:
+        object:
+
+get_monitoring_history:
+  name: Get monitoring history
+  description: Read 25-hour, 8-day, and 13-month heating duty history and 168-hour temperature history from the thermostat.
+  target:
+    device:
+      integration: hass_ensto_ble
+
+list_secondaries:
+  name: List secondary devices
+  description: Read Primary-Secondary group role and paired secondary thermostats (ELTE6-BT and EPHE5-BT, firmware 1.10.2+).
+  target:
+    device:
+      integration: hass_ensto_ble
