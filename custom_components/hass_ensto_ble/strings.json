@@ -1,0 +1,58 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Select Ensto BLE Thermostat",
+        "description": "Select a thermostat currently in pairing mode (blue LED blinking slowly).",
+        "data": {
+          "mac_address": "Thermostat"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Pair Ensto BLE Thermostat",
+        "description": "Do you want to pair and set up {name}?"
+      },
+      "adapter": {
+        "title": "Select Bluetooth Adapter",
+        "description": "Choose a preferred Bluetooth adapter/proxy or automatic signal-strength selection.",
+        "data": {
+          "adapter_source": "Bluetooth adapter"
+        }
+      },
+      "currency": {
+        "title": "Energy & Connection Settings",
+        "description": "Select the currency stored on the thermostat and how Home Assistant maintains the Bluetooth connection.",
+        "data": {
+          "currency": "Currency",
+          "connection_mode": "Connection mode"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Ensto BLE Thermostat",
+        "description": "Press the pairing button on thermostat {mac_address} for 0.5–7 seconds until the blue LED blinks slowly, then submit."
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect or authenticate. Ensure the blue pairing LED is blinking and the thermostat is within Bluetooth range."
+    },
+    "abort": {
+      "already_configured": "This thermostat is already configured.",
+      "no_devices_found": "No Ensto BLE thermostats in pairing mode were found after 60 seconds. Hold the pairing button for 0.5–7 seconds until the blue LED blinks.",
+      "not_in_pairing_mode": "Thermostat is not in pairing mode.",
+      "reauth_successful": "Re-authentication was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ensto BLE Thermostat Options",
+        "data": {
+          "adapter_source": "Bluetooth adapter",
+          "currency": "Currency",
+          "connection_mode": "Connection mode"
+        }
+      }
+    }
+  }
+}

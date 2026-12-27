@@ -1,18 +1,36 @@
-"""Base entity for Ensto BLE integration."""
+"""Base entity classes for Ensto BLE integration (v1.0.0)."""
+from __future__ import annotations
+
 import contextlib
 
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from .const import DOMAIN
+
+from .const import CONNECTION_MODE_ON_DEMAND, DOMAIN
+
+
+def _build_device_info(manager) -> DeviceInfo:
+    """Build consistent DeviceInfo across all Ensto BLE entity platforms."""
+    name = manager.device_name or f"Ensto Thermostat {manager.mac_address}"
+    sw_ver = getattr(manager, "sw_app_version", None) or getattr(manager, "sw_version", None)
+    return DeviceInfo(
+        identifiers={(DOMAIN, manager.mac_address)},
+        name=name,
+        manufacturer="Ensto",
+        model=manager.model_number or "model name not available",
+        sw_version=sw_ver,
+        hw_version=getattr(manager, "hw_version", None),
+    )
+
 
 class EnstoBaseEntity(Entity):
     """Base entity class for Ensto BLE entities."""
 
     _attr_has_entity_name = True
 
-    def __init__(self, manager):
+    def __init__(self, manager) -> None:
         """Initialize the base entity."""
         self._manager = manager
 
@@ -22,6 +40,23 @@ class EnstoBaseEntity(Entity):
         if coordinator is not None and hasattr(coordinator, "lock"):
             return coordinator.lock
         return contextlib.nullcontext()
+
+    @contextlib.asynccontextmanager
+    async def _action_session(self):
+        """Manage on-demand BLE connection around entity write operations.
+
+        In persistent mode (default), coordinator owns connection lifecycle so actions
+        are never blocked behind background reconnects.
+        """
+        is_on_demand = getattr(self._manager, "connection_mode", None) == CONNECTION_MODE_ON_DEMAND
+        if is_on_demand:
+            await self._manager.ensure_connection(force=True)
+        async with self._coordinator_lock():
+            try:
+                yield
+            finally:
+                if is_on_demand:
+                    await self._manager.disconnect_session()
 
     @property
     def available(self) -> bool:
@@ -49,27 +84,9 @@ class EnstoBaseEntity(Entity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return device info for Home Assistant device registry.
+        """Return device info for Home Assistant device registry."""
+        return _build_device_info(self._manager)
 
-        Contains:
-        - identifiers: MAC address as the device identifier
-        - name: device name or default name with MAC
-        - manufacturer: fixed value "Ensto"
-        - model: model number if available
-        - sw_version: software version if available
-        - hw_version: hardware version if available
-        """
-        name = self._manager.device_name or f"Ensto Thermostat {self._manager.mac_address}"
-
-        # Keyword arguments work with both the TypedDict (before 2026.11) and the dataclass
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._manager.mac_address)},
-            name=name,
-            manufacturer="Ensto",
-            model=self._manager.model_number or "model name not available",
-            sw_version=getattr(self._manager, "sw_version", None),
-            hw_version=getattr(self._manager, "hw_version", None),
-        )
 
 class EnstoCoordinatorEntity(CoordinatorEntity):
     """Base entity class for Ensto BLE entities backed by DataUpdateCoordinator."""
@@ -77,7 +94,7 @@ class EnstoCoordinatorEntity(CoordinatorEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
 
-    def __init__(self, coordinator, manager):
+    def __init__(self, coordinator, manager) -> None:
         """Initialize the coordinator entity."""
         super().__init__(coordinator)
         self._manager = manager
@@ -88,6 +105,19 @@ class EnstoCoordinatorEntity(CoordinatorEntity):
             return self.coordinator.lock
         return contextlib.nullcontext()
 
+    @contextlib.asynccontextmanager
+    async def _action_session(self):
+        """Manage on-demand BLE connection around entity write operations."""
+        is_on_demand = getattr(self._manager, "connection_mode", None) == CONNECTION_MODE_ON_DEMAND
+        if is_on_demand:
+            await self._manager.ensure_connection(force=True)
+        async with self._coordinator_lock():
+            try:
+                yield
+            finally:
+                if is_on_demand:
+                    await self._manager.disconnect_session()
+
     @property
     def available(self) -> bool:
         """Return True if coordinator update succeeded and device is available."""
@@ -96,16 +126,8 @@ class EnstoCoordinatorEntity(CoordinatorEntity):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device info for Home Assistant device registry."""
-        name = self._manager.device_name or f"Ensto Thermostat {self._manager.mac_address}"
+        return _build_device_info(self._manager)
 
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._manager.mac_address)},
-            name=name,
-            manufacturer="Ensto",
-            model=self._manager.model_number or "model name not available",
-            sw_version=getattr(self._manager, "sw_version", None),
-            hw_version=getattr(self._manager, "hw_version", None),
-        )
 
 class EnstoConfigEntity(EnstoBaseEntity):
     """Base entity class for slow-changing configuration entities."""

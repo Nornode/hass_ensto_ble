@@ -1,135 +1,1003 @@
-"""Support for Ensto BLE devices."""
-import logging
+"""BLE GATT client and state manager for Ensto BLE thermostats (v1.0.0)."""
+from __future__ import annotations
+
 import asyncio
+from datetime import datetime
+import logging
+import random
 import time
-from typing import Optional
+from typing import Any, Optional
+
 from bleak import BleakClient
 from bleak.exc import BleakError
-from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from homeassistant.components import bluetooth
-from homeassistant.core import HomeAssistant
-from .storage_manager import EnstoStorageManager
-from datetime import datetime, timedelta
-from dateutil.relativedelta import relativedelta
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
-from .data_coordinator import EnstoRealTimeCoordinator
 
 from .const import (
-    MANUFACTURER_ID,
-    ERROR_CODES_BYTE0,
-    ERROR_CODES_BYTE1,
-    ACTIVE_MODES,
-    EXTERNAL_CONTROL_MODES,
-    MODE_MAP,
-    CURRENCY_MAP,
-    CURRENCY_SYMBOLS,
-    DEVICE_NAME_UUID,
-    MODEL_NUMBER_UUID,
-    SOFTWARE_REVISION_UUID,
-    HARDWARE_REVISION_UUID,
-    DATE_AND_TIME_UUID,
-    DAYLIGHT_SAVING_UUID,
-    HEATING_MODE_UUID,
-    BOOST_UUID,
-    FLOOR_LIMITS_UUID,
-    FLOOR_SENSOR_TYPE_UUID,
     ADAPTIVE_TEMPERATURE_CONTROL_UUID,
-    HEATING_POWER_UUID,
-    FLOOR_AREA_UUID,
-    CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID,
-    ENERGY_UNIT_UUID,
+    ALL_MANUFACTURER_IDS,
+    BOOST_UUID,
     CALENDAR_CONTROL_UUID,
     CALENDAR_DAY_UUID,
-    VACATION_TIME_UUID,
     CALENDAR_MODE_UUID,
+    CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID,
+    CHILD_LOCK_UUID,
+    CONNECTION_MODE_ON_DEMAND,
+    CONNECTION_MODE_PERSISTENT,
+    CONTROLLER_ID_HA,
+    CONTROLLER_ID_NONE,
+    CURRENCY_MAP,
+    CURRENCY_SYMBOLS,
+    DATE_AND_TIME_UUID,
+    DAY_NAMES,
+    DAYLIGHT_SAVING_UUID,
+    DEFAULT_CONNECTION_MODE,
+    DEFAULT_KEEPALIVE_SECONDS,
+    DEFAULT_ON_DEMAND_SECONDS,
+    DEVICE_NAME_UUID,
+    DOMAIN,
+    ENERGY_UNIT_UUID,
+    EXT_MODE_ABSOLUTE,
+    EXT_MODE_OFF,
+    EXT_MODE_RELATIVE,
+    EXTERNAL_CONTROL_MODES,
+    EXTERNAL_CONTROL_UUID,
     FACTORY_RESET_ID_UUID,
+    FLOOR_AREA_UUID,
+    FLOOR_LIMITS_UUID,
+    FLOOR_SENSOR_TYPE_UUID,
+    HARDWARE_REVISION_UUID,
+    HEATING_MODE_COMBINATION,
+    HEATING_MODE_FLOOR,
+    HEATING_MODE_POWER,
+    HEATING_MODE_ROOM,
+    HEATING_MODE_UUID,
+    HEATING_POWER_UUID,
+    LED_BRIGHTNESS_UUID,
+    MANUFACTURING_DATE_UUID,
+    MODE_MAP,
+    MODEL_NUMBER_UUID,
     MONITORING_DATA_UUID,
+    OPERATING_MODE_ORPHAN,
+    OPERATING_MODE_SECONDARY,
+    POWER_CONTROL_CYCLE_UUID,
+    PRIMARY_CONTROL_DATA_UUID,
+    PRIMARY_SECONDARY_SERVICE_UUID,
     REAL_TIME_INDICATION_POWER_CONSUMPTION_UUID,
-    FORCE_CONTROL_UUID,
+    SECONDARY_DEVICE_RECORD_UUID,
+    SOFTWARE_REVISION_UUID,
+    VACATION_TIME_UUID,
 )
+from .data_coordinator import EnstoDataUpdateCoordinator
+from .protocol import (
+    ModelProfile,
+    ParsedAdvertisement,
+    SegmentError,
+    decode_calendar_day_record,
+    decode_child_lock,
+    decode_external_control,
+    decode_factory_reset_id,
+    decode_floor_sensor_config,
+    decode_hardware_revision,
+    decode_led_brightness,
+    decode_manufacturing_date,
+    decode_monitoring_data,
+    decode_power_consumption,
+    decode_primary_control_data,
+    decode_real_time_indication,
+    decode_room_calibration_and_limits,
+    decode_schedule_name,
+    decode_secondary_device_record,
+    decode_software_revision,
+    encode_calendar_day_record,
+    encode_child_lock,
+    encode_external_control,
+    encode_floor_sensor_offset_update,
+    encode_led_brightness,
+    encode_room_calibration_and_limits,
+    encode_room_calibration_only,
+    encode_schedule_name,
+    get_model_profile,
+    parse_advertisement,
+    parse_firmware_tuple,
+    reassemble_segments,
+    segment_payload,
+)
+from .storage_manager import EnstoStorageManager
 
 _LOGGER = logging.getLogger(__name__)
 
-# Upper bound for packets in one split read; the largest payload (monitoring data) needs far fewer
+# Upper bound for packets in one split read; 891B monitoring data at MTU=23 needs ~47 packets.
 MAX_SPLIT_PACKETS = 100
-
-# Valid real-time temperature ranges (°C) from the protocol specification
-ROOM_TEMP_RANGE = (-5.0, 35.0)
-FLOOR_TEMP_RANGE = (-5.0, 50.0)
-
-# Seconds to wait after a failed clock synchronization before trying again
+SPLIT_OPERATION_TIMEOUT = 30.0
 CLOCK_SYNC_RETRY_DELAY = 600
 
-class EnstoThermostatManager:
-    """Manager for Ensto BLE thermostats."""
 
-    def __init__(self, hass: HomeAssistant, mac_address: str, adapter_source: str = "auto") -> None:
+class EnstoPairingRequiredError(HomeAssistantError):
+    """Raised when reading Factory Reset ID returns 0 (device not in pairing mode)."""
+
+
+class EnstoSecondaryWriteBlockedError(HomeAssistantError):
+    """Raised when External Control write is attempted on a secondary group member."""
+
+
+def _build_client_class(
+    preferred_sources: set[str],
+    excluded_sources: set[str],
+) -> type[BleakClientWithServiceCache]:
+    """Build a BleakClientWithServiceCache subclass honoring pinned/excluded HA scanners.
+
+    Home Assistant's HaBleakClientWrapper discards the BLEDevice passed to __init__ and
+    re-selects the highest-RSSI scanner inside _async_get_best_available_backend_and_device.
+    Overriding that hook ensures pinned adapters and unbonded-adapter exclusions actually take effect.
+    """
+    if not preferred_sources and not excluded_sources:
+        return BleakClientWithServiceCache
+
+    class _EnstoBleakClient(BleakClientWithServiceCache):
+        def _async_get_best_available_backend_and_device(self, manager):  # type: ignore[override]
+            getter = getattr(self, "_async_get_backend_for_ble_device", None)
+            addr = getattr(self, "_HaBleakClientWrapper__address", None)
+            if callable(getter) and addr and hasattr(manager, "async_scanner_devices_by_address"):
+                candidates = list(manager.async_scanner_devices_by_address(addr, True))
+                candidates.sort(
+                    key=lambda x: getattr(getattr(x, "advertisement", None), "rssi", -127),
+                    reverse=True,
+                )
+                if preferred_sources:
+                    for cand in candidates:
+                        src, aliases = EnstoThermostatManager._extract_adapter_sources(cand)
+                        if preferred_sources & (aliases | {src}):
+                            if backend := getter(manager, cand.scanner, cand.ble_device):
+                                return backend
+                for cand in candidates:
+                    src, aliases = EnstoThermostatManager._extract_adapter_sources(cand)
+                    if not (excluded_sources & (aliases | {src})):
+                        if backend := getter(manager, cand.scanner, cand.ble_device):
+                            return backend
+            return super()._async_get_best_available_backend_and_device(manager)
+
+    return _EnstoBleakClient
+
+
+class EnstoThermostatManager:
+    """Manage BLE connectivity, authentication, caching, and GATT operations."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        mac_address: str,
+        adapter_source: str = "auto",
+        connection_mode: str = DEFAULT_CONNECTION_MODE,
+        scan_interval_seconds: int | None = None,
+    ) -> None:
         """Initialize the manager."""
         self.hass = hass
         self.mac_address = mac_address
         self.adapter_source = adapter_source
+        self.connection_mode = connection_mode
+        if scan_interval_seconds is not None:
+            self.scan_interval_seconds = scan_interval_seconds
+        elif connection_mode == CONNECTION_MODE_ON_DEMAND:
+            self.scan_interval_seconds = DEFAULT_ON_DEMAND_SECONDS
+        else:
+            self.scan_interval_seconds = DEFAULT_KEEPALIVE_SECONDS
+
         self._fallback_active_until: float = 0
         self._last_successful_read: Optional[float] = None
         self._gatt_lock = asyncio.Lock()
         self.client: Optional[BleakClient] = None
         self._connect_lock = asyncio.Lock()
         self.scanner = None
+        self._unsub_adv_callback = None
+        self.last_advertisement: ParsedAdvertisement | None = None
+
         self.storage_manager = EnstoStorageManager(hass)
-        self.model_number = None
-        self.device_name = None
-        self.coordinator = None
-        self.config_data = {
+        self.model_number: str | None = None
+        self.device_name: str | None = None
+        self.sw_version: str | None = None
+        self.sw_version_info: dict[str, str | None] = {}
+        self.hw_version: str | None = None
+        self.manufacturing_date: str | None = None
+        self.config_entry = None
+        self.coordinator: EnstoDataUpdateCoordinator | None = None
+
+        self._discovered_service_uuids: set[str] = set()
+        self._discovered_char_uuids: set[str] = set()
+
+        self.config_data: dict[str, Any] = {
             "boost": None,
             "heating_mode": None,
+            "power_control_cycle": None,
             "adaptive_temp": None,
             "daylight_saving": None,
             "floor_limits": None,
             "floor_sensor_type": None,
             "calibration": None,
+            "calibration_and_limits": None,
             "heating_power": None,
             "floor_area": None,
             "energy_unit": None,
             "vacation_time": None,
             "calendar_mode": None,
+            "led_brightness": None,
+            "child_lock": None,
+            "external_control": None,
             "force_control": None,
+            "primary_control": None,
         }
         self.connected_at: Optional[float] = None
-        # True once the Factory Reset ID is written; reads and writes before that
-        # return dummy values or drop the connection (spec 1.1.4, 1.1.5)
         self._authenticated = False
         self._has_connected_once: bool = False
-        # Failed connection still to be closed, so the adapter or proxy releases it
         self._stale_client: Optional[BleakClient] = None
-        # Monotonic time of the last failed clock sync, None after a success
         self._clock_sync_failed_at: Optional[float] = None
         self._failed_connect_count: int = 0
         self._reconnect_backoff_until: float = 0.0
 
+        # Share adapter failure/bond memory across ConfigEntryNotReady retries and reloads
+        adapter_cache: dict[str, Any] = {}
+        if hass is not None and hasattr(hass, "data") and isinstance(hass.data, dict) and mac_address:
+            adapter_cache = hass.data.setdefault(f"{DOMAIN}_adapter_state", {}).setdefault(
+                mac_address.upper(), {"failed": {}, "last_good": None, "not_found_count": 0}
+            )
+        self._adapter_cache = adapter_cache
+        self._failed_adapters: dict[str, float] = adapter_cache.get("failed", {})
+        self._last_good_adapter_source: str | None = adapter_cache.get("last_good")
+        self._last_selected_adapter_source: str | None = None
+
+    @property
+    def model_profile(self) -> ModelProfile:
+        """Return static capability profile for the connected thermostat model."""
+        return get_model_profile(self.model_number)
+
+    @property
+    def sw_app_version(self) -> str | None:
+        """Return clean application firmware version (e.g. '1.14.0')."""
+        if self.sw_version_info and self.sw_version_info.get("app_version"):
+            return self.sw_version_info["app_version"]
+        if self.sw_version:
+            return self.sw_version.split(";", 1)[0].strip()
+        return None
+
+    @property
+    def is_ota_mode(self) -> bool:
+        """Return True if advertisement indicates firmware update (OTA) mode."""
+        return bool(self.last_advertisement and self.last_advertisement.is_ota)
+
     @property
     def available(self) -> bool:
         """Return True if device is available and data is fresh."""
+        if self.is_ota_mode:
+            return False
+
+        if self.connection_mode == CONNECTION_MODE_ON_DEMAND:
+            if not self._has_connected_once:
+                return False
+            if self._last_successful_read is not None:
+                stale_limit = max(360, self.scan_interval_seconds * 3)
+                if time.monotonic() - self._last_successful_read > stale_limit:
+                    return False
+            return True
+
         if not self._authenticated or self.client is None or not self.client.is_connected:
             return False
-        # Stale timeout: 180 seconds (6 missed 30s update cycles)
         if self._last_successful_read is not None:
             if time.monotonic() - self._last_successful_read > 180:
                 return False
         return True
 
-    def get_real_time_coordinator(self):
+    def get_supported_heating_modes(self) -> list[int]:
+        """Return sorted supported heating mode numbers (Setpoint Limits > Model Profile)."""
+        cal = self.config_data.get("calibration_and_limits")
+        if isinstance(cal, dict) and cal.get("supported_modes"):
+            return sorted(cal["supported_modes"])
+        return sorted(self.model_profile.supported_modes)
+
+    def get_mode_setpoint_limits(self, mode_number: int) -> tuple[float, float]:
+        """Return active (min, max) setpoint limits for a heating mode."""
+        key_map = {
+            HEATING_MODE_FLOOR: "floor",
+            HEATING_MODE_ROOM: "room",
+            HEATING_MODE_COMBINATION: "combination",
+            HEATING_MODE_POWER: "power",
+        }
+        cal = self.config_data.get("calibration_and_limits")
+        key = key_map.get(mode_number)
+        if key and isinstance(cal, dict):
+            lim = (cal.get("limits") or {}).get(key)
+            if isinstance(lim, dict) and lim.get("min") is not None and lim.get("max") is not None:
+                return (float(lim["min"]), float(lim["max"]))
+
+        profile = self.model_profile
+        if mode_number == HEATING_MODE_FLOOR:
+            return (profile.floor_min_c, profile.floor_max_c)
+        if mode_number in (HEATING_MODE_ROOM, HEATING_MODE_COMBINATION):
+            return (profile.room_min_c, profile.room_max_c)
+        return (0.0, 100.0)
+
+    def is_secondary_in_group(self) -> bool:
+        """Return True if thermostat is a Secondary or Orphan in a primary-secondary group."""
+        if self.last_advertisement and self.last_advertisement.operating_mode in (
+            OPERATING_MODE_SECONDARY,
+            OPERATING_MODE_ORPHAN,
+        ):
+            return True
+        pc = self.config_data.get("primary_control")
+        if isinstance(pc, dict) and pc.get("is_secondary_or_orphan"):
+            return True
+        ec = self.config_data.get("external_control")
+        if isinstance(ec, dict) and ec.get("is_group_secondary_controller"):
+            return True
+        return False
+
+    def supports_external_control(self) -> bool:
+        """Return True if device supports 19-byte External Control (Section 10.1: FW >= 1.7)."""
+        if parse_firmware_tuple(self.sw_version) < (1, 7, 0):
+            return False
+        if self._discovered_char_uuids:
+            return EXTERNAL_CONTROL_UUID.lower() in self._discovered_char_uuids
+        return True
+
+    def supports_primary_secondary(self) -> bool:
+        """Return True if device supports Primary-Secondary groups (ELTE6/EPHE5 FW >= 1.10.2)."""
+        if not self.model_profile.supports_groups:
+            return False
+        if self._discovered_service_uuids:
+            return PRIMARY_SECONDARY_SERVICE_UUID.lower() in self._discovered_service_uuids
+        return parse_firmware_tuple(self.sw_version) >= (1, 10, 2)
+
+    def get_real_time_coordinator(self) -> EnstoDataUpdateCoordinator:
+        """Return or create the DataUpdateCoordinator for this thermostat."""
         if not self.coordinator:
-            self.coordinator = EnstoRealTimeCoordinator(self.hass, self)
+            self.coordinator = EnstoDataUpdateCoordinator(
+                self.hass, self, config_entry=self.config_entry
+            )
         return self.coordinator
+
+    def setup(self) -> None:
+        """Set up Bluetooth scanner and passive advertisement listener."""
+        self.scanner = bluetooth.async_get_scanner(self.hass)
+        if (
+            self.mac_address
+            and self._unsub_adv_callback is None
+            and hasattr(bluetooth, "async_register_callback")
+            and callable(getattr(bluetooth, "async_register_callback", None))
+        ):
+            try:
+                matcher = {"address": self.mac_address}
+                self._unsub_adv_callback = bluetooth.async_register_callback(
+                    self.hass,
+                    self._handle_bluetooth_advertisement,
+                    matcher,
+                    bluetooth.BluetoothScanningMode.ACTIVE,
+                )
+            except Exception as err:
+                _LOGGER.debug("Passive advertisement callback unavailable for %s: %s", self.mac_address, err)
+
+    @callback
+    def _handle_bluetooth_advertisement(self, service_info: Any, _change: Any) -> None:
+        """Track operating mode, external control status, and OTA state from advertisements."""
+        mdata = getattr(service_info, "manufacturer_data", None)
+        name = getattr(service_info, "name", None)
+        parsed = parse_advertisement(mdata, name)
+        if parsed is not None:
+            self.last_advertisement = parsed
+            async_dispatcher_send(self.hass, f"ensto_connection_state_{self.mac_address}")
+
+    async def initialize(self) -> None:
+        """Initialize the connection."""
+        await self.connect()
+
+    async def disconnect_session(self) -> None:
+        """Disconnect active BLE session cleanly (used by connect-on-demand mode)."""
+        await self._disconnect_stale_client()
+        client, self.client = self.client, None
+        self._authenticated = False
+        if client is not None:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=10)
+            except Exception as err:
+                _LOGGER.debug("Error disconnecting session for %s: %s", self.mac_address, err)
+
+    async def cleanup(self) -> None:
+        """Unsubscribe listeners and disconnect BLE client."""
+        if self._unsub_adv_callback is not None:
+            try:
+                if callable(self._unsub_adv_callback):
+                    self._unsub_adv_callback()
+            except Exception:
+                pass
+            self._unsub_adv_callback = None
+
+        await self._disconnect_stale_client()
+        try:
+            if self.client:
+                await self.client.disconnect()
+        except Exception as err:
+            _LOGGER.debug("Error during cleanup disconnect: %s", err)
+        finally:
+            self.client = None
+            self._authenticated = False
+
+    def _record_discovered_services(self) -> None:
+        """Cache discovered GATT service and characteristic UUIDs (Section 12)."""
+        self._discovered_service_uuids.clear()
+        self._discovered_char_uuids.clear()
+        services = getattr(self.client, "services", None)
+        if services is None:
+            return
+        try:
+            for service in services:
+                s_uuid = getattr(service, "uuid", None)
+                if isinstance(s_uuid, str):
+                    self._discovered_service_uuids.add(s_uuid.lower())
+                for char in getattr(service, "characteristics", []) or []:
+                    c_uuid = getattr(char, "uuid", None)
+                    if isinstance(c_uuid, str):
+                        self._discovered_char_uuids.add(c_uuid.lower())
+        except TypeError:
+            # Mocked client where .services is a non-iterable MagicMock
+            return
+
+    @staticmethod
+    def _extract_adapter_sources(scanner_dev) -> tuple[str, set[str]]:
+        """Extract canonical adapter source and all matching aliases for a scanner device."""
+        aliases: set[str] = set()
+        canonical: str | None = None
+
+        scanner = getattr(scanner_dev, "scanner", None)
+        scanner_src = getattr(scanner, "source", None) if scanner is not None else None
+        if isinstance(scanner_src, str) and scanner_src:
+            canonical = scanner_src
+            aliases.add(scanner_src)
+
+        ble_dev = getattr(scanner_dev, "ble_device", scanner_dev)
+        details = getattr(ble_dev, "details", None)
+        if isinstance(details, dict):
+            for key in ("source", "path"):
+                val = details.get(key)
+                if isinstance(val, str) and val:
+                    aliases.add(val)
+                    if canonical is None:
+                        canonical = val
+        elif details is not None:
+            src_attr = getattr(details, "source", None)
+            if isinstance(src_attr, str) and src_attr:
+                aliases.add(src_attr)
+                if canonical is None:
+                    canonical = src_attr
+
+        if canonical is None:
+            canonical = str(type(details))
+            aliases.add(canonical)
+
+        return canonical, aliases
+
+    def _select_ble_device(self, log_adapter=None):
+        """Find the best BLEDevice for this thermostat, honoring adapter_source and bond history."""
+        from homeassistant.components.bluetooth import async_scanner_devices_by_address
+
+        now = time.monotonic()
+        for src in [s for s, exp in self._failed_adapters.items() if exp <= now]:
+            self._failed_adapters.pop(src, None)
+
+        devices_iter = async_scanner_devices_by_address(self.hass, self.mac_address, connectable=True)
+        devices_list = list(devices_iter) if devices_iter else []
+
+        device = None
+        selected_src: str | None = None
+        configured_src = getattr(self, "adapter_source", "auto")
+        fallback_active = getattr(self, "_fallback_active_until", 0) > now
+
+        if devices_list:
+            if log_adapter:
+                log_adapter("Found %d adapters for %s:", len(devices_list), self.mac_address)
+                for d in devices_list:
+                    rssi = getattr(d.advertisement, "rssi", "unknown") if hasattr(d, "advertisement") else "unknown"
+                    src, _ = self._extract_adapter_sources(d)
+                    failed_note = " [deprioritized after failed connect/auth]" if src in self._failed_adapters else ""
+                    log_adapter(" - Available Adapter: %s (RSSI: %s)%s", src, rssi, failed_note)
+
+            def _sort_key(d) -> tuple[int, int]:
+                src, _ = self._extract_adapter_sources(d)
+                healthy = 0 if src in self._failed_adapters else 1
+                rssi = (
+                    getattr(d.advertisement, "rssi", -100)
+                    if hasattr(d, "advertisement") and isinstance(getattr(d.advertisement, "rssi", None), (int, float))
+                    else -100
+                )
+                return (healthy, int(rssi))
+
+            devices_list.sort(key=_sort_key, reverse=True)
+
+            strict_pin = False
+            if configured_src != "auto":
+                if fallback_active:
+                    if log_adapter:
+                        _LOGGER.warning(
+                            "Preferred adapter %s is in fallback mode. Auto-selecting best bonded/RSSI adapter.",
+                            configured_src,
+                        )
+                else:
+                    strict_pin = True
+                    for d in devices_list:
+                        src, aliases = self._extract_adapter_sources(d)
+                        if configured_src in aliases:
+                            device = d.ble_device
+                            selected_src = src
+                            if log_adapter:
+                                log_adapter(
+                                    "Forced Bluetooth adapter %s for %s based on user config",
+                                    src,
+                                    self.mac_address,
+                                )
+                            break
+
+            # Prefer the adapter that previously authenticated (holds the BLE SMP bond)
+            if not device and not strict_pin and self._last_good_adapter_source:
+                for d in devices_list:
+                    src, aliases = self._extract_adapter_sources(d)
+                    if self._last_good_adapter_source in aliases and src not in self._failed_adapters:
+                        device = d.ble_device
+                        selected_src = src
+                        if log_adapter:
+                            log_adapter(
+                                "Selected previously bonded adapter %s for %s",
+                                src,
+                                self.mac_address,
+                            )
+                        break
+
+            if not device and not strict_pin:
+                cand_src, cand_aliases = self._extract_adapter_sources(devices_list[0])
+                # In multi-scanner setups, do not grab ACL with an unbonded/failed non-preferred
+                # adapter: holding ACL stops the thermostat from advertising to the bonded proxy.
+                has_other_scanners = False
+                async_current_scanners = getattr(bluetooth, "async_current_scanners", None)
+                if callable(async_current_scanners):
+                    try:
+                        scanners = [
+                            s for s in (async_current_scanners(self.hass) or [])
+                            if getattr(s, "connectable", True)
+                        ]
+                        has_other_scanners = len(scanners) > 1
+                    except Exception:
+                        has_other_scanners = False
+
+                is_preferred_or_bonded = (
+                    (configured_src != "auto" and configured_src in cand_aliases)
+                    or (self._last_good_adapter_source and self._last_good_adapter_source in cand_aliases)
+                )
+                if cand_src in self._failed_adapters and has_other_scanners and not is_preferred_or_bonded:
+                    if log_adapter:
+                        log_adapter(
+                            "Skipping failed/unbonded adapter %s for %s while waiting for bonded proxy advertisement",
+                            cand_src,
+                            self.mac_address,
+                        )
+                else:
+                    device = devices_list[0].ble_device
+                    selected_src = cand_src
+                    if log_adapter:
+                        best_rssi = (
+                            getattr(devices_list[0].advertisement, "rssi", "unknown")
+                            if hasattr(devices_list[0], "advertisement")
+                            else "unknown"
+                        )
+                        log_adapter(
+                            "Selected best available adapter %s for %s (RSSI: %s dBm)",
+                            selected_src,
+                            self.mac_address,
+                            best_rssi,
+                        )
+
+        if not device and (configured_src == "auto" or fallback_active) and not self._failed_adapters:
+            device = (
+                bluetooth.async_ble_device_from_address(self.hass, self.mac_address, connectable=True)
+                or bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+            )
+            if device:
+                selected_src, _ = self._extract_adapter_sources(device)
+                if log_adapter:
+                    log_adapter(
+                        "Fallback selected Bluetooth adapter for %s is: %s",
+                        self.mac_address,
+                        selected_src,
+                    )
+
+        self._last_selected_adapter_source = selected_src
+        return device
+
+    async def connect(self) -> None:
+        """Establish encrypted, Factory-Reset-ID-authenticated BLE connection."""
+        if not await self._connect_lock.acquire():
+            raise BleakError("Already connecting")
+
+        try:
+            if self.client and self.client.is_connected and self._authenticated:
+                return
+
+            if self.is_ota_mode:
+                raise BleakError(f"Thermostat {self.mac_address} is in firmware update (OTA) mode")
+
+            if self.client is not None:
+                self._stale_client, self.client = self.client, None
+
+            await self._disconnect_stale_client()
+
+            _LOGGER.debug("Finding device %s", self.mac_address)
+            log_adapter = _LOGGER.info if not self._has_connected_once else _LOGGER.debug
+            device = self._select_ble_device(log_adapter=log_adapter)
+
+            if not device:
+                nf_count = int(self._adapter_cache.get("not_found_count", 0)) + 1
+                if self._adapter_cache:
+                    self._adapter_cache["not_found_count"] = nf_count
+                if getattr(self, "adapter_source", "auto") != "auto" and nf_count >= 5:
+                    self._fallback_active_until = time.monotonic() + 600
+                    _LOGGER.warning(
+                        "Device %s not found on preferred adapter %s after %d attempts. Enabled fallback for 10 min.",
+                        self.mac_address,
+                        self.adapter_source,
+                        nf_count,
+                    )
+                raise BleakError(f"Device {self.mac_address} not found on eligible Bluetooth adapter")
+
+            self._authenticated = False
+
+            configured_src = getattr(self, "adapter_source", "auto")
+            fallback_active = getattr(self, "_fallback_active_until", 0) > time.monotonic()
+            preferred_sources: set[str] = set()
+            if configured_src != "auto" and not fallback_active:
+                preferred_sources.add(configured_src)
+            elif self._last_good_adapter_source:
+                preferred_sources.add(self._last_good_adapter_source)
+            excluded_sources = set(self._failed_adapters.keys()) - preferred_sources
+            client_cls = _build_client_class(preferred_sources, excluded_sources)
+
+            _LOGGER.debug("Device [%s]: establishing connection", self.mac_address)
+            self.client = await establish_connection(
+                client_cls,
+                device,
+                self.mac_address,
+                disconnected_callback=self._on_disconnected,
+                ble_device_callback=self._select_ble_device,
+            )
+            connected_scanner = getattr(self.client, "_connected_scanner", None)
+            actual_src = getattr(connected_scanner, "source", None) if connected_scanner is not None else None
+            if isinstance(actual_src, str) and actual_src:
+                self._last_selected_adapter_source = actual_src
+            _LOGGER.debug(
+                "Device [%s]: connection established via %s",
+                self.mac_address,
+                self._last_selected_adapter_source or "default",
+            )
+
+            self._record_discovered_services()
+
+            _LOGGER.debug("Pairing with device %s", self.mac_address)
+            await self.client.pair()
+            _LOGGER.debug("Paired device %s", self.mac_address)
+
+            stored_id = await self.read_device_info()
+            had_stored_id = stored_id is not None
+
+            if stored_id is None:
+                _LOGGER.info("No stored Factory Reset ID for %s, reading in pairing mode", self.mac_address)
+                device_id = await self.read_factory_reset_id()
+                if not device_id:
+                    raise EnstoPairingRequiredError(
+                        f"Thermostat {self.mac_address} is not in pairing mode (Factory Reset ID read as 0). "
+                        "Press the thermostat button for 0.5-7 s until the blue LED blinks."
+                    )
+                await self.write_device_info(self.mac_address, device_id)
+                stored_id = device_id
+
+            try:
+                await self.write_factory_reset_id(stored_id)
+            except Exception as auth_err:
+                # Section 5.3: If the link is still connected when the write fails, the stored
+                # Factory Reset ID was rejected (e.g. after a >7 s factory reset). Do NOT retry
+                # automatically, or 5 failures will lock out authentication for 1 minute.
+                if had_stored_id and self.client is not None and getattr(self.client, "is_connected", False):
+                    self._stale_client, self.client = self.client, None
+                    await self._disconnect_stale_client()
+                    raise ConfigEntryAuthFailed(
+                        f"Authentication rejected by {self.mac_address}. Put the thermostat in pairing mode to re-authenticate."
+                    ) from auth_err
+                raise
+
+            self._authenticated = True
+
+            model_number = await self.read_model_number()
+            if model_number is None:
+                raise BleakError("Could not read model number")
+            self.model_number = model_number
+            self.device_name = await self.read_device_name()
+
+            _LOGGER.info(
+                "Authenticated session with %s (%s)",
+                self.device_name or self.model_number,
+                self.mac_address,
+            )
+            self.connected_at = time.monotonic()
+            self._has_connected_once = True
+            self._failed_connect_count = 0
+            self._reconnect_backoff_until = 0.0
+            if self._adapter_cache:
+                self._adapter_cache["not_found_count"] = 0
+            if self._last_selected_adapter_source:
+                self._last_good_adapter_source = self._last_selected_adapter_source
+                if self._adapter_cache:
+                    self._adapter_cache["last_good"] = self._last_selected_adapter_source
+                self._failed_adapters.pop(self._last_selected_adapter_source, None)
+
+        except ConfigEntryAuthFailed:
+            # Never loop/backoff on auth rejection; HA pauses the entry for user reauth.
+            if self.client is not None:
+                self._stale_client = self.client
+            self.client = None
+            raise
+        except Exception as err:
+            if self._last_selected_adapter_source:
+                if self._adapter_cache:
+                    self._adapter_cache["not_found_count"] = 0
+                err_text = str(err).lower()
+                is_bond_mismatch = "authenticationfailed" in err_text or "pairing failed" in err_text
+                if is_bond_mismatch and self._last_selected_adapter_source != getattr(self, "adapter_source", "auto"):
+                    self._failed_adapters[self._last_selected_adapter_source] = time.monotonic() + 600.0
+                elif getattr(self, "adapter_source", "auto") == "auto":
+                    self._failed_adapters[self._last_selected_adapter_source] = time.monotonic() + 20.0
+            self._failed_connect_count += 1
+            base_backoff = min(120.0, 5.0 * (2 ** min(self._failed_connect_count - 1, 5)))
+            jitter = random.uniform(0, 5.0)
+            self._reconnect_backoff_until = time.monotonic() + base_backoff + jitter
+            _LOGGER.error(
+                "Failed to connect to %s: %s (attempt %d, backing off for %.1fs)",
+                self.mac_address,
+                err,
+                self._failed_connect_count,
+                base_backoff + jitter,
+            )
+            if self.client is not None:
+                self._stale_client = self.client
+            self.client = None
+            raise
+        finally:
+            self._connect_lock.release()
+
+    def _on_disconnected(self, client: BleakClient) -> None:
+        """Handle disconnection event from bleak/proxy."""
+        _LOGGER.debug("Device %s disconnected", self.mac_address)
+        self._authenticated = False
+        self._drop_client(client)
+        if self.hass is not None:
+            async_dispatcher_send(self.hass, f"ensto_connection_state_{self.mac_address}")
+
+    async def ensure_connection(self, force: bool = False) -> None:
+        """Ensure that we have an active, authenticated connection to the device."""
+        if self.client and self.client.is_connected and self._authenticated:
+            return
+
+        now = time.monotonic()
+        if not force and now < self._reconnect_backoff_until:
+            wait_sec = self._reconnect_backoff_until - now
+            raise BleakError(
+                f"Connection backoff active for {self.mac_address} "
+                f"({wait_sec:.1f}s remaining, {self._failed_connect_count} consecutive failures)"
+            )
+
+        await self.connect()
+
+    async def _ble_read(self, uuid: str, label: str = "") -> Optional[bytes]:
+        """Read a direct GATT characteristic under the GATT lock."""
+        async with self._gatt_lock:
+            return await self._ble_read_unlocked(uuid, label)
+
+    async def _ble_read_unlocked(self, uuid: str, label: str = "") -> Optional[bytes]:
+        """Internal unlocked implementation of single GATT read."""
+        name = label or uuid
+        client = self.client
+
+        if not client or not client.is_connected or not self._authenticated:
+            _LOGGER.error("Device not connected, cannot read %s.", name)
+            return None
+
+        try:
+            data = await client.read_gatt_char(uuid)
+            self._last_successful_read = time.monotonic()
+            return bytes(data) if data is not None else None
+        except BleakError as err:
+            _LOGGER.error("BLE error reading %s: %s", name, err)
+            self._drop_client(client)
+            return None
+        except Exception as err:
+            _LOGGER.error("Failed to read %s: %s", name, err)
+            self._drop_client(client)
+            return None
+
+    async def _ble_write(self, uuid: str, data: bytes | bytearray, label: str = "") -> bool:
+        """Write a direct GATT characteristic with response=True under the GATT lock."""
+        async with self._gatt_lock:
+            return await self._ble_write_unlocked(uuid, data, label)
+
+    async def _ble_write_unlocked(self, uuid: str, data: bytes | bytearray, label: str = "") -> bool:
+        """Internal unlocked implementation of single GATT write."""
+        name = label or uuid
+        client = self.client
+
+        if not client or not client.is_connected or not self._authenticated:
+            _LOGGER.error("Device not connected, cannot write %s.", name)
+            return False
+
+        try:
+            await client.write_gatt_char(uuid, bytes(data), response=True)
+            self._last_successful_read = time.monotonic()
+            return True
+        except BleakError as err:
+            _LOGGER.error("BLE error writing %s: %s", name, err)
+            self._drop_client(client)
+            return False
+        except Exception as err:
+            _LOGGER.error("Failed to write %s: %s", name, err)
+            self._drop_client(client)
+            return False
+
+    def _drop_client(self, client: BleakClient) -> None:
+        """Forget a failed connection unless a newer one has already replaced it."""
+        if self.client is client:
+            self.client = None
+            self._stale_client = client
+
+    async def _disconnect_stale_client(self) -> None:
+        """Close a failed connection so the adapter or proxy releases it."""
+        client, self._stale_client = self._stale_client, None
+        if client is None:
+            return
+        _LOGGER.debug("Closing old connection to %s", self.mac_address)
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=10)
+        except Exception as err:
+            _LOGGER.debug("Error closing old connection to %s: %s", self.mac_address, err)
+
+    async def _ble_read_split(self, uuid: str, label: str = "") -> Optional[bytes]:
+        """Read a segmented characteristic with CRC-6 verification under the GATT lock."""
+        async with self._gatt_lock:
+            return await self._ble_read_split_unlocked(uuid, label)
+
+    async def _ble_read_split_unlocked(self, uuid: str, label: str = "") -> Optional[bytes]:
+        """Read all segments of a characteristic and verify START/END framing and CRC-6.
+
+        Retries once automatically if segment framing or CRC-6 fails (Appendix B).
+        Preserves all trailing 0x00 bytes of the binary payload.
+        """
+        name = label or uuid
+        for attempt in range(2):
+            segments: list[bytes] = []
+            try:
+                async with asyncio.timeout(SPLIT_OPERATION_TIMEOUT):
+                    for _ in range(MAX_SPLIT_PACKETS):
+                        packet = await self._ble_read_unlocked(uuid, label)
+                        if packet is None:
+                            return None
+                        if not packet:
+                            raise SegmentError("Received empty ATT packet")
+
+                        segments.append(bytes(packet))
+                        if packet[0] & 0x40:
+                            break
+                    else:
+                        raise SegmentError(f"Exceeded {MAX_SPLIT_PACKETS} segments reading {name}")
+
+                return reassemble_segments(segments)
+            except (SegmentError, TimeoutError) as err:
+                if attempt == 0 and self.client and self.client.is_connected:
+                    _LOGGER.warning("Segmented read error on %s (%s), retrying once", name, err)
+                    continue
+                _LOGGER.error("Segmented read failed on %s: %s", name, err)
+                return None
+
+        return None
+
+    async def _ble_write_split(self, uuid: str, data: bytes, label: str = "") -> bool:
+        """Write a segmented characteristic with MTU-4 chunking and CRC-6 under the GATT lock."""
+        async with self._gatt_lock:
+            return await self._ble_write_split_unlocked(uuid, data, label)
+
+    async def _ble_write_split_unlocked(self, uuid: str, data: bytes, label: str = "") -> bool:
+        """Split payload by negotiated MTU - 4, attach START/END+CRC6 headers, and write sequentially."""
+        raw_mtu = getattr(self.client, "mtu_size", 23) if self.client else 23
+        mtu = raw_mtu if isinstance(raw_mtu, int) and raw_mtu >= 23 else 23
+        segments = segment_payload(data, mtu=mtu)
+
+        for index, packet in enumerate(segments, start=1):
+            _LOGGER.debug(
+                "Writing %s segment %d/%d (%d bytes, MTU=%d)",
+                label or uuid,
+                index,
+                len(segments),
+                len(packet),
+                mtu,
+            )
+            if not await self._ble_write_unlocked(uuid, packet, label):
+                return False
+            if index < len(segments):
+                await asyncio.sleep(0.05)
+
+        return True
+
+    async def write_device_info(self, device_address: str, factory_reset_id: int) -> None:
+        """Persist Factory Reset ID to Home Assistant storage."""
+        await self.storage_manager.async_save_device_data(device_address, factory_reset_id)
+
+    async def read_device_info(self) -> Optional[int]:
+        """Load stored Factory Reset ID from Home Assistant storage."""
+        device_data = await self.storage_manager.async_load_device_data(self.mac_address)
+        if device_data:
+            return device_data.get("factory_reset_id")
+        return None
+
+    def find_ensto_devices(self) -> dict[str, tuple[Any, Any, ParsedAdvertisement]]:
+        """Scan and find all Ensto thermostats supporting current or legacy advertisements."""
+        discovered: dict[str, tuple[Any, Any, ParsedAdvertisement]] = {}
+
+        for discovery_info in bluetooth.async_discovered_service_info(self.hass):
+            adv = getattr(discovery_info, "advertisement", discovery_info)
+            mdata = getattr(adv, "manufacturer_data", None) or getattr(
+                discovery_info, "manufacturer_data", None
+            )
+            if not mdata or not any(cid in mdata for cid in ALL_MANUFACTURER_IDS):
+                continue
+            name = getattr(discovery_info, "name", None) or getattr(adv, "local_name", None)
+            parsed = parse_advertisement(mdata, name)
+            if parsed is not None and not parsed.is_ota:
+                discovered[discovery_info.address] = (discovery_info, adv, parsed)
+
+        return discovered
+
+    def find_devices_in_pairing_mode(self) -> dict[str, tuple[Any, Any]]:
+        """Find Ensto BLE thermostats currently advertising pairing state 1."""
+        pairing_devices: dict[str, tuple[Any, Any]] = {}
+        for addr, (discovery_info, adv, parsed) in self.find_ensto_devices().items():
+            latest = bluetooth.async_last_service_info(self.hass, addr)
+            if latest is not None:
+                latest_parsed = parse_advertisement(
+                    getattr(latest, "manufacturer_data", None),
+                    getattr(latest, "name", None),
+                )
+                if latest_parsed is not None:
+                    parsed = latest_parsed
+            if parsed.is_pairing:
+                _LOGGER.info(
+                    "Ensto thermostat %s (%s, model %s) is in pairing mode",
+                    discovery_info.name,
+                    addr,
+                    parsed.model_raw,
+                )
+                pairing_devices[addr] = (discovery_info, adv)
+        return pairing_devices
+
+    async def read_factory_reset_id(self) -> Optional[int]:
+        """Read 10-byte Device Factory Reset ID characteristic (never logs the credential)."""
+        data = await self.client.read_gatt_char(FACTORY_RESET_ID_UUID)
+        reset_id, _mac = decode_factory_reset_id(bytes(data))
+        return reset_id
+
+    async def write_factory_reset_id(self, factory_reset_id: int) -> None:
+        """Write 4-byte Factory Reset ID to authenticate the BLE session."""
+        id_bytes = int(factory_reset_id).to_bytes(4, byteorder="little")
+        await self.client.write_gatt_char(FACTORY_RESET_ID_UUID, id_bytes, response=True)
 
     async def async_refresh_config_cache(self) -> None:
         """Refresh all slow-changing configuration settings from the device."""
         if not self._authenticated or not self.client or not self.client.is_connected:
             return
 
-        model = self.model_number or ""
-        is_eco16 = "ECO16" in model
-        has_floor_sensor = is_eco16 or "ECO10" in model
-        supports_ext = self.supports_external_control()
+        profile = self.model_profile
 
         async def _safe_read(label: str, coro):
             if not self.client or not self.client.is_connected:
@@ -148,6 +1016,10 @@ class EnstoThermostatManager:
         if h_mode is not None:
             self.config_data["heating_mode"] = h_mode
 
+        p_cycle = await _safe_read("power control cycle", self.read_power_control_cycle())
+        if p_cycle is not None:
+            self.config_data["power_control_cycle"] = p_cycle
+
         adaptive = await _safe_read("adaptive temp", self.read_adaptive_temp_control())
         if adaptive is not None:
             self.config_data["adaptive_temp"] = adaptive["enabled"]
@@ -156,14 +1028,20 @@ class EnstoThermostatManager:
         if dst:
             self.config_data["daylight_saving"] = dst
 
-        if "ECO10" not in model:
-            calib = await _safe_read("room calibration", self.read_room_sensor_calibration())
-            if calib is not None:
+        # Calibration characteristic also carries 18-byte Setpoint Limits on all models (Section 6.5)
+        calib = await _safe_read("room calibration and setpoint limits", self.read_room_sensor_calibration())
+        if calib is not None:
+            self.config_data["calibration_and_limits"] = calib
+            if profile.has_room_sensor:
                 self.config_data["calibration"] = calib["calibration_value"]
 
         h_power = await _safe_read("heating power", self.read_heating_power())
         if h_power:
             self.config_data["heating_power"] = h_power
+
+        fa = await _safe_read("floor area", self.read_floor_area())
+        if fa:
+            self.config_data["floor_area"] = fa
 
         e_unit = await _safe_read("energy unit", self.read_energy_unit())
         if e_unit:
@@ -177,887 +1055,233 @@ class EnstoThermostatManager:
         if cal_mode is not None:
             self.config_data["calendar_mode"] = cal_mode
 
-        if is_eco16:
+        led = await _safe_read("LED brightness", self.read_led_brightness())
+        if led:
+            self.config_data["led_brightness"] = led
+
+        lock = await _safe_read("child lock", self.read_child_lock())
+        if lock:
+            self.config_data["child_lock"] = lock
+
+        if profile.has_floor_limits:
             fl = await _safe_read("floor limits", self.read_floor_limits())
             if fl:
                 self.config_data["floor_limits"] = fl
 
-        if has_floor_sensor:
+        if profile.has_floor_sensor:
             fs = await _safe_read("floor sensor config", self.read_floor_sensor_config())
             if fs:
                 self.config_data["floor_sensor_type"] = fs
 
-            fa = await _safe_read("floor area", self.read_floor_area())
-            if fa:
-                self.config_data["floor_area"] = fa
+        if self.supports_primary_secondary():
+            pc = await _safe_read("primary control data", self.read_primary_control_data())
+            if pc:
+                self.config_data["primary_control"] = pc
 
-        if supports_ext:
-            fc = await _safe_read("force control", self.read_force_control())
-            if fc:
-                self.config_data["force_control"] = fc
+        if self.supports_external_control():
+            ec = await _safe_read("external control", self.read_external_control())
+            if ec:
+                self.config_data["external_control"] = ec
+                self.config_data["force_control"] = ec
 
-        from homeassistant.helpers.dispatcher import async_dispatcher_send
         async_dispatcher_send(self.hass, f"ensto_config_updated_{self.mac_address}")
         _LOGGER.debug("Configuration cache refreshed for %s", self.mac_address)
 
-    def supports_external_control(self) -> bool:
-        """Check if firmware supports external control (1.14+)."""
-        if not hasattr(self, 'sw_version') or not self.sw_version:
-            return False
-        try:
-            # Parse version like "1.14.0;..." -> 1.14
-            version_str = self.sw_version.split(';')[0]
-            parts = version_str.split('.')
-            major = int(parts[0])
-            minor = int(parts[1]) if len(parts) > 1 else 0
-            return (major, minor) >= (1, 14)
-        except (ValueError, IndexError):
-            _LOGGER.debug("Could not parse firmware version: %s", self.sw_version)
-            return False
-
-    def setup(self) -> None:
-        """Set up the scanner when needed."""
-        self.scanner = bluetooth.async_get_scanner(self.hass)
-
-    async def initialize(self) -> None:
-        """Initialize the connection."""
-        await self.connect()
-
-    async def cleanup(self) -> None:
-        """Clean up the connection."""
-        await self._disconnect_stale_client()
-        try:
-            if self.client and self.client.is_connected:
-                await self.client.disconnect()
-        except Exception as e:
-            _LOGGER.debug("Error during cleanup disconnect: %s", e)
-        finally:
-            self.client = None
-
-    def _select_ble_device(self, log_adapter=None):
-        """Find the best BLEDevice for this thermostat, honoring adapter_source."""
-        from homeassistant.components.bluetooth import async_scanner_devices_by_address
-        devices_iter = async_scanner_devices_by_address(self.hass, self.mac_address, connectable=True)
-        devices_list = list(devices_iter) if devices_iter else []
-
-        device = None
-        if devices_list:
-            if log_adapter:
-                log_adapter("Found %d adapters for %s:", len(devices_list), self.mac_address)
-                for d in devices_list:
-                    rssi = getattr(d.advertisement, 'rssi', 'unknown') if hasattr(d, 'advertisement') else 'unknown'
-                    details = getattr(d.ble_device, 'details', None)
-                    if isinstance(details, dict):
-                        src = details.get('source', details.get('path', str(details)))
-                    else:
-                        src = getattr(details, 'source', str(type(details)))
-                    log_adapter(" - Available Adapter: %s (RSSI: %s)", src, rssi)
-
-            # Sort devices by RSSI (highest/best signal first)
-            devices_list.sort(key=lambda d: getattr(d.advertisement, 'rssi', -100) if hasattr(d, 'advertisement') else -100, reverse=True)
-
-            if getattr(self, 'adapter_source', 'auto') != 'auto':
-                fallback_active = getattr(self, '_fallback_active_until', 0) > time.monotonic()
-
-                if fallback_active:
-                    if log_adapter:
-                        _LOGGER.warning("Preferred adapter %s is in fallback mode. Auto-selecting best RSSI adapter.", self.adapter_source)
-                else:
-                    for d in devices_list:
-                        details = getattr(d.ble_device, 'details', None)
-                        if isinstance(details, dict):
-                            src = details.get('source', details.get('path', str(details)))
-                        else:
-                            src = getattr(details, 'source', str(type(details)))
-                        if src == self.adapter_source:
-                            device = d.ble_device
-                            if log_adapter:
-                                log_adapter("Forced Bluetooth adapter %s for %s based on user config", src, self.mac_address)
-                            break
-
-            if not device:
-                device = devices_list[0].ble_device
-                if log_adapter:
-                    best_rssi = getattr(devices_list[0].advertisement, 'rssi', 'unknown') if hasattr(devices_list[0], 'advertisement') else 'unknown'
-                    log_adapter("Selected best available adapter for %s based on RSSI (%s dBm)", self.mac_address, best_rssi)
-
-        if not device:
-            device = (
-                bluetooth.async_ble_device_from_address(self.hass, self.mac_address, connectable=True)
-                or bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
-            )
-            if device and log_adapter:
-                adapter_source = getattr(device.details, 'source', str(type(device.details))) if hasattr(device, 'details') else "Unknown"
-                log_adapter("Fallback selected Bluetooth adapter for %s is: %s", self.mac_address, adapter_source)
-
-        return device
-
-    async def connect(self) -> None:
-        """Establish connection to the device."""
-        if await self._connect_lock.acquire():
-            try:
-                if self.client and self.client.is_connected:
-                    return
-
-                # A failed connection left open would block the device from reconnecting
-                await self._disconnect_stale_client()
-
-                _LOGGER.debug("Finding device %s", self.mac_address)
-                log_adapter = _LOGGER.info if not self._has_connected_once else _LOGGER.debug
-                device = self._select_ble_device(log_adapter=log_adapter)
-
-                if not device:
-                    if getattr(self, 'adapter_source', 'auto') != 'auto':
-                        self._fallback_active_until = time.monotonic() + 600
-                        _LOGGER.warning("Device %s not found on preferred adapter %s. Enabled fallback for 10 min.", self.mac_address, self.adapter_source)
-                    raise Exception(f"Device {self.mac_address} not found")
-
-                # Block _ble_read/_ble_write until the new connection is authenticated
-                self._authenticated = False
-
-                # Use bleak-retry-connector
-                _LOGGER.debug("Device [%s]: establishing connection", self.mac_address)
-                self.client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    device,
-                    self.mac_address,
-                    disconnected_callback=self._on_disconnected,
-                    ble_device_callback=self._select_ble_device,
-                )
-                _LOGGER.debug("Device [%s]: connection established", self.mac_address)
-
-                # always pair to set encryption (matching upstream v0.6.2; avoid unpair()
-                # which drops the proxy bond and triggers pairing loops)
-                _LOGGER.debug("Pairing with device %s", self.mac_address)
-                await self.client.pair()
-                _LOGGER.debug("Paired device %s", self.mac_address)
-
-                # Check storage first
-                stored_id = await self.read_device_info()
-                
-                if stored_id is None:
-                    # No stored ID, need to get factory_reset_id from device
-                    _LOGGER.info("No stored Factory Reset ID found, attempting pairing...")
-                        
-                    # Get Factory Reset ID from device
-                    try:
-                        device_id = await self.read_factory_reset_id()
-                        if device_id:
-                            _LOGGER.info("Got Factory Reset ID from device")
-                            await self.write_device_info(self.mac_address, device_id)
-                            stored_id = device_id
-                        else:
-                            raise Exception("Could not get Factory Reset ID from device")
-                    except Exception as e:
-                        _LOGGER.error("Error reading Factory Reset ID from device: %s", e)
-                        raise
-                
-                # Write Factory Reset ID to device
-                await self.write_factory_reset_id(stored_id)
-                self._authenticated = True
-
-                # Read and store model number and device name after successful connection.
-                # Entities depend on the model, so a failed read fails the connection
-                # instead of replacing a known model with None.
-                model_number = await self.read_model_number()
-                if model_number is None:
-                    raise Exception("Could not read model number")
-                self.model_number = model_number
-                self.device_name = await self.read_device_name()
-                
-                _LOGGER.info("Successfully verified Factory Reset ID and read model number")
-                self.connected_at = time.monotonic()
-                self._has_connected_once = True
-                self._failed_connect_count = 0
-                self._reconnect_backoff_until = 0.0
-
-            except Exception as e:
-                import random
-                self._failed_connect_count += 1
-                base_backoff = min(120.0, 5.0 * (2 ** min(self._failed_connect_count - 1, 5)))
-                jitter = random.uniform(0, 5.0)
-                self._reconnect_backoff_until = time.monotonic() + base_backoff + jitter
-                _LOGGER.error(
-                    "Failed to connect to %s: %s (attempt %d, backing off for %.1fs)",
-                    self.mac_address, str(e), self._failed_connect_count, base_backoff + jitter
-                )
-                if self.client is not None:
-                    self._stale_client = self.client
-                self.client = None
-                raise
-            finally:
-                self._connect_lock.release()
-        else:
-            raise Exception("Already connecting")
-
-    def _on_disconnected(self, client: BleakClient) -> None:
-        """Handle disconnection event from bleak/proxy."""
-        _LOGGER.debug("Device %s disconnected", self.mac_address)
-        self._authenticated = False
-        self._drop_client(client)
-        if self.hass is not None:
-            from homeassistant.helpers.dispatcher import async_dispatcher_send
-            async_dispatcher_send(self.hass, f"ensto_connection_state_{self.mac_address}")
-
-    async def ensure_connection(self, force: bool = False) -> None:
-        """Ensure that we have a connection to the device.
-        
-        Args:
-            force: If True, ignore any active reconnect backoff cooldown.
-        """
-        if self.client and self.client.is_connected and self._authenticated:
-            return
-
-        now = time.monotonic()
-        if not force and now < self._reconnect_backoff_until:
-            wait_sec = self._reconnect_backoff_until - now
-            raise BleakError(
-                f"Connection backoff active for {self.mac_address} ({wait_sec:.1f}s remaining, {self._failed_connect_count} consecutive failures)"
-            )
-
-        await self.connect()
-
-    async def _ble_read(self, uuid: str, label: str = "") -> Optional[bytes]:
-        """Read a single GATT characteristic under the GATT lock.
-
-        Not suitable for split-packet characteristics; use _ble_read_split() for those.
-
-        Args:
-            uuid:  UUID of the GATT characteristic to read.
-            label: Human-readable name for log messages, e.g. "boost config".
-                   Falls back to the UUID string when omitted.
-
-        Returns:
-            Raw bytes from the characteristic, or None on any failure.
-        """
-        async with self._gatt_lock:
-            return await self._ble_read_unlocked(uuid, label)
-
-    async def _ble_read_unlocked(self, uuid: str, label: str = "") -> Optional[bytes]:
-        """Internal unlocked implementation of single GATT read."""
-        name = label or uuid
-        client = self.client
-
-        if not client or not client.is_connected or not self._authenticated:
-            _LOGGER.error("Device not connected, cannot read %s.", name)
-            return None
-
-        try:
-            data = await client.read_gatt_char(uuid)
-            self._last_successful_read = time.monotonic()
-            return data
-        except BleakError as e:
-            _LOGGER.error("BLE error reading %s: %s", name, e)
-            self._drop_client(client)
-            return None
-        except Exception as e:
-            _LOGGER.error("Failed to read %s: %s", name, e)
-            # e.g. a proxy timeout; the connection is unusable
-            self._drop_client(client)
-            return None
-
-    async def _ble_write(self, uuid: str, data: bytes | bytearray, label: str = "") -> bool:
-        """Write a single GATT characteristic with response=True under the GATT lock.
-
-        Not suitable for split-packet characteristics; use _ble_write_split() for those.
-
-        Args:
-            uuid:  UUID of the GATT characteristic to write.
-            data:  Payload bytes to send.
-            label: Human-readable name for log messages, e.g. "boost config".
-                   Falls back to the UUID string when omitted.
-
-        Returns:
-            True on success, False on any failure.
-        """
-        async with self._gatt_lock:
-            return await self._ble_write_unlocked(uuid, data, label)
-
-    async def _ble_write_unlocked(self, uuid: str, data: bytes | bytearray, label: str = "") -> bool:
-        """Internal unlocked implementation of single GATT write."""
-        name = label or uuid
-        client = self.client
-
-        if not client or not client.is_connected or not self._authenticated:
-            _LOGGER.error("Device not connected, cannot write %s.", name)
-            return False
-
-        try:
-            await client.write_gatt_char(uuid, data, response=True)
-            self._last_successful_read = time.monotonic()
-            return True
-        except BleakError as e:
-            _LOGGER.error("BLE error writing %s: %s", name, e)
-            self._drop_client(client)
-            return False
-        except Exception as e:
-            _LOGGER.error("Failed to write %s: %s", name, e)
-            # e.g. a proxy timeout; the connection is unusable
-            self._drop_client(client)
-            return False
-
-    def _drop_client(self, client: BleakClient) -> None:
-        """Forget a failed connection, unless a newer one has already replaced it.
-
-        A read on an old connection can fail just after connect() has set up a
-        new one; clearing self.client then would throw the new connection away.
-        """
-        if self.client is client:
-            self.client = None
-            self._stale_client = client
-
-    async def _disconnect_stale_client(self) -> None:
-        """Close a failed connection so the adapter or proxy releases it.
-
-        Otherwise an ESPHome proxy can keep the link open: the device stops
-        advertising and a new connection attempt reuses the broken link.
-        """
-        client, self._stale_client = self._stale_client, None
-        if client is None:
-            return
-        _LOGGER.debug("Closing old connection to %s", self.mac_address)
-        try:
-            await asyncio.wait_for(client.disconnect(), timeout=10)
-        except Exception as e:
-            _LOGGER.debug("Error closing old connection to %s: %s", self.mac_address, e)
-
-    async def write_device_info(self, device_address: str, factory_reset_id: int) -> None:
-        """Write device info to Home Assistant storage."""
-        await self.storage_manager.async_save_device_data(device_address, factory_reset_id)
-
-    async def read_device_info(self) -> Optional[int]:
-        """Read device info from Home Assistant storage."""
-        device_data = await self.storage_manager.async_load_device_data(self.mac_address)
-        if device_data:
-            return device_data.get("factory_reset_id")
-        return None
-
-    def find_ensto_devices(self):
-        """Scan and find Ensto devices with manufacturer 0x2806 (big endian)."""
-        discovered_devices = {}
-        
-        for discovery_info in bluetooth.async_discovered_service_info(self.hass):
-            advertisement_data = discovery_info.advertisement
-            if (advertisement_data and
-                advertisement_data.manufacturer_data and
-                MANUFACTURER_ID in advertisement_data.manufacturer_data):
-                discovered_devices[discovery_info.address] = (discovery_info, advertisement_data)
-        
-        return discovered_devices
-
-    def find_devices_in_pairing_mode(self):
-        """Find BLE devices that are in pairing mode (PAIRINGFLAG=1)."""
-        ensto_devices = self.find_ensto_devices()
-        
-        pairing_devices = {}
-        for addr, (discovery_info, adv) in ensto_devices.items():
-            try:
-                service_info = bluetooth.async_last_service_info(self.hass, addr)
-                fields = service_info.manufacturer_data[MANUFACTURER_ID].decode('ascii').split(';')
-                if len(fields) >= 2 and fields[1] == "1":
-                    _LOGGER.info("Device %s address %s is in pairing mode", discovery_info.name, discovery_info.address)
-                    pairing_devices[addr] = (discovery_info, adv)
-                else:
-                    _LOGGER.debug("Device %s address %s is NOT in pairing mode", discovery_info.name, discovery_info.address)
-
-            except Exception as e:
-                _LOGGER.error("Error parsing manufacturer data: %s", e)
-                
-        return pairing_devices
-
-    async def read_factory_reset_id(self) -> Optional[int]:
-        """Read Factory Reset ID from the BLE device."""
-        try:
-            data = await self.client.read_gatt_char(FACTORY_RESET_ID_UUID)
-            factory_reset_id = int.from_bytes(data[:4], byteorder="little")
-            return factory_reset_id
-        except Exception as e:
-            raise Exception(f"Failed to read factory reset ID: {e}") from e
-
-    async def write_factory_reset_id(self, factory_reset_id: int) -> None:
-        """Write the Factory Reset ID to the BLE device."""
-        try:
-            id_bytes = factory_reset_id.to_bytes(4, byteorder="little")
-            await self.client.write_gatt_char(FACTORY_RESET_ID_UUID, id_bytes)
-        except Exception as e:
-            raise Exception(f"Failed to write factory reset ID: {e}") from e
-
-    async def _ble_read_split(self, uuid: str, label: str = "") -> Optional[bytes]:
-        """Read a split-packet characteristic and return the combined payload."""
-        async with self._gatt_lock:
-            return await self._ble_read_split_unlocked(uuid, label)
-
-    async def _ble_read_split_unlocked(self, uuid: str, label: str = "") -> Optional[bytes]:
-        """Internal unlocked implementation of split read.
-
-        Each packet starts with a header byte; bit 0x40 marks the last packet.
-        Packets are read with _ble_read_unlocked(), so connection checks and BLE error
-        handling are the same as for single reads.
-
-        Args:
-            uuid:  UUID of the GATT characteristic to read.
-            label: Human-readable name for log messages, e.g. "monitoring data".
-                   Falls back to the UUID string when omitted.
-
-        Returns:
-            Combined payload without trailing zero padding, or None on any failure.
-        """
-        combined = bytearray()
-
-        for _ in range(MAX_SPLIT_PACKETS):
-            packet = await self._ble_read_unlocked(uuid, label)
-            if packet is None:
-                return None
-            if not packet:
-                break
-
-            combined.extend(packet[1:])
-
-            # Last packet has the 0x40 bit set in the header
-            if packet[0] & 0x40:
-                break
-        else:
-            _LOGGER.error("Too many packets reading %s", label or uuid)
-            return None
-
-        # Remove padding bytes (zeros from the end)
-        return bytes(combined).rstrip(b'\x00')
-
-    async def _ble_write_split(self, uuid: str, data: bytes, label: str = "") -> bool:
-        """Write a split-packet characteristic as two packets."""
-        async with self._gatt_lock:
-            return await self._ble_write_split_unlocked(uuid, data, label)
-
-    async def _ble_write_split_unlocked(self, uuid: str, data: bytes, label: str = "") -> bool:
-        """Internal unlocked implementation of split write.
-
-        The payload is always split into two halves. The first packet has
-        header 0x80 and the last packet header 0x40. Packets are written with
-        _ble_write_unlocked(), so connection checks and BLE error handling are the same
-        as for single writes.
-
-        Args:
-            uuid:  UUID of the GATT characteristic to write.
-            data:  Payload bytes to send.
-            label: Human-readable name for log messages, e.g. "calendar day".
-                   Falls back to the UUID string when omitted.
-
-        Returns:
-            True on success, False on any failure.
-        """
-        name = label or uuid
-        chunk_size = (len(data) + 1) // 2
-        chunks = [(0x80, data[:chunk_size]), (0x40, data[chunk_size:])]
-
-        for index, (header, chunk) in enumerate(chunks, start=1):
-            packet = bytearray([header]) + chunk
-            _LOGGER.debug("Writing %s packet %d/%d: %s", name, index, len(chunks), packet.hex())
-
-            if not await self._ble_write_unlocked(uuid, packet, label):
-                return False
-
-            # Small delay between packets
-            await asyncio.sleep(0.1)
-
-        return True
-
-    def parse_real_time_indication(self, data: bytes) -> dict:
-        """
-        Parse real time indication data packet.
-        
-        Data format:
-        BYTE[0-1]: Target temperature (uint16_t, 50-500 scaled to 5.0-50.0)
-        BYTE[2]: Temperature setting % (uint8_t, 0-100)
-        BYTE[3-4]: Room temperature (int16_t, -50 to 350 scaled to -5.0 to 35.0)
-        BYTE[5-6]: Floor temperature (int16_t, -50 to 500 scaled to -5.0 to 50.0)
-        BYTE[7]: Active relay state (0=off, 1=on)
-        BYTE[8-11]: Alarm code
-        BYTE[12]: Active mode (1=manual, 2=calendar, 3=vacation)
-        BYTE[13]: Active heating mode
-        BYTE[14]: Boost mode (0=disabled, 1=enabled)
-        BYTE[15-16]: Boost setpoint minutes
-        BYTE[17-18]: Boost remaining minutes
-        BYTE[19]: Potentiometer absolute % value (0-100)
-        """
-        if not data or len(data) < 20:
-            _LOGGER.error("Invalid data length: %s", len(data) if data else 0)
-            return {}
-
-        try:
-            # Target temperature (uint16, scaled)
-            target_temp = int.from_bytes(data[0:2], byteorder='little') / 10
-            
-            # Temperature setting percentage
-            temp_setting_percent = data[2]
-            
-            # Room temperature (int16, scaled)
-            room_temp = int.from_bytes(data[3:5], byteorder='little', signed=True) / 10
-            
-            # Floor temperature (int16, scaled)
-            floor_temp = int.from_bytes(data[5:7], byteorder='little', signed=True) / 10
-
-            # The device can report invalid values (e.g. -277 °C) right after connecting
-            if not ROOM_TEMP_RANGE[0] <= room_temp <= ROOM_TEMP_RANGE[1]:
-                _LOGGER.debug("Ignoring out-of-range room temperature: %.1f", room_temp)
-                room_temp = None
-            if not FLOOR_TEMP_RANGE[0] <= floor_temp <= FLOOR_TEMP_RANGE[1]:
-                _LOGGER.debug("Ignoring out-of-range floor temperature: %.1f", floor_temp)
-                floor_temp = None
-            
-            # Active relay state
-            relay_active = bool(data[7])
-            
-            # Parse alarm codes (first 2 bytes only, as others are reserved)
-            alarm_bytes = data[8:10]
-            active_alarms = []
-            
-            # Parse each byte and its corresponding error codes
-            error_code_maps = [ERROR_CODES_BYTE0, ERROR_CODES_BYTE1]
-            for byte_idx, error_map in enumerate(error_code_maps):
-                byte_value = alarm_bytes[byte_idx]
-                for bit_mask, error_msg in error_map.items():
-                    if byte_value & bit_mask:
-                        active_alarms.append(error_msg)
-            
-            # Store both raw code and parsed alarms
-            alarm_code = int.from_bytes(alarm_bytes, byteorder='little')
-
-            # Active modes
-            active_mode = ACTIVE_MODES.get(data[12], "Unknown")
-
-            # Active heating mode
-            heating_mode = MODE_MAP.get(data[13], "Unknown")
-
-            # Boost settings
-            boost_enabled = bool(data[14])
-            boost_setpoint = int.from_bytes(data[15:17], byteorder='little')
-            boost_remaining = int.from_bytes(data[17:19], byteorder='little')
-            
-            # Potentiometer value
-            potentiometer_value = data[19]
-            
-            return {
-                "target_temperature": target_temp,
-                "temperature_setting_percent": temp_setting_percent,
-                "room_temperature": room_temp,
-                "floor_temperature": floor_temp,
-                "relay_active": relay_active,
-                "alarm_code": alarm_code,
-                "active_alarms": active_alarms,
-                "active_mode": active_mode,
-                "heating_mode": heating_mode,
-                "boost_enabled": boost_enabled,
-                "boost_setpoint_minutes": boost_setpoint,
-                "boost_remaining_minutes": boost_remaining,
-                "potentiometer_value": potentiometer_value
-            }
-        except Exception as e:
-            _LOGGER.error("Error parsing real time indication: %s", e)
-            return {}
+    def parse_real_time_indication(self, data: bytes) -> dict[str, Any]:
+        """Parse 19-, 21-, or 37-byte Real-Time Indication payload."""
+        parsed = decode_real_time_indication(data)
+        if not parsed:
+            _LOGGER.error("Invalid real-time indication length: %s", len(data) if data else 0)
+        return parsed
 
     async def read_model_number(self) -> Optional[str]:
-        """Read model number via GATT characteristic."""
-        # Read the raw bytes
-        model_number_raw = await self._ble_read(MODEL_NUMBER_UUID, "model number")
-        if model_number_raw is None:
+        """Read Model Number via Device Information Service."""
+        raw = await self._ble_read(MODEL_NUMBER_UUID, "model number")
+        if raw is None:
+            return None
+        return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip() or None
+
+    async def read_device_name(self) -> Optional[str]:
+        """Read user-defined 60-byte segmented Device Name."""
+        raw = await self._ble_read_split(DEVICE_NAME_UUID, "device name")
+        if raw is None:
+            return None
+        name_bytes = raw.split(b"\x00", 1)[0]
+        if not name_bytes:
+            return None
+        try:
+            return name_bytes.decode("utf-8")
+        except UnicodeDecodeError as err:
+            _LOGGER.error("Failed to decode device name: %s", err)
             return None
 
-        # Decode using UTF-8
-        try:
-            return model_number_raw.decode('utf-8')
-        except UnicodeDecodeError as e:
-            _LOGGER.error("Failed to read model number: %s", e)
+    async def read_software_revision(self) -> Optional[str]:
+        """Read Software Revision ('<app>;<ble_stack>;<bootloader>')."""
+        data = await self._ble_read(SOFTWARE_REVISION_UUID, "software revision")
+        if data is None:
             return None
+        self.sw_version_info = decode_software_revision(data)
+        return self.sw_version_info["raw"]
 
-    async def set_heating_mode(self, mode: int) -> None:
-        """Set heating mode."""
-        try:
-            await self.write_heating_mode(mode)
-        except Exception as e:
-            _LOGGER.error("Failed to set heating mode: %s", e)
+    async def read_hardware_revision(self) -> Optional[str]:
+        """Read 4-byte Hardware Revision ('major.minor' or None when 0.0)."""
+        data = await self._ble_read(HARDWARE_REVISION_UUID, "hardware revision")
+        if data is None:
+            return None
+        return decode_hardware_revision(data)
 
-    async def set_adaptive_temp_control(self, enabled: bool) -> None:
-        """Set adaptive temperature control."""
-        try:
-            await self.write_adaptive_temp_control(enabled)
-        except Exception as e:
-            _LOGGER.error("Failed to set adaptive temperature control: %s", e)
+    async def read_manufacturing_date(self) -> Optional[str]:
+        """Read 4-byte Manufacturing Date ('YYYY-MM-DD')."""
+        data = await self._ble_read(MANUFACTURING_DATE_UUID, "manufacturing date")
+        if data is None:
+            return None
+        self.manufacturing_date = decode_manufacturing_date(data)
+        return self.manufacturing_date
 
-    async def read_boost(self) -> dict:
-        """Read boost configuration from device."""
-        # Read raw data from device
+    async def read_boost(self) -> Optional[dict[str, Any]]:
+        """Read 8-byte Boost configuration."""
         data = await self._ble_read(BOOST_UUID, "boost config")
-        if not data:
+        if not data or len(data) < 8:
             return None
-
-        if len(data) < 8:
-            _LOGGER.error("Invalid boost data length: %d", len(data))
-            return None
-
-        # Parse data
-        enabled = bool(data[0])  # First byte is enable flag
-
-        # Parse temperature offset (bytes 1-2 as signed int16)
-        # Convert from raw value (2150 = 21.5 degrees)
-        offset_raw = int.from_bytes(data[1:3], byteorder='little', signed=True)
-        offset_degrees = offset_raw / 100.0
-
-        # Parse percentage offset (byte 3)
-        # Convert percentage offset byte to signed int (range -128 to 127)
-        offset_percentage = int.from_bytes([data[3]], byteorder='little', signed=True)
-
-        # Parse time setpoint (bytes 4-5 as unsigned int16)
-        setpoint_minutes = int.from_bytes(data[4:6], byteorder='little')
-
-        # Parse remaining time (bytes 6-7 as unsigned int16)
-        remaining_minutes = int.from_bytes(data[6:8], byteorder='little')
-
+        offset_raw = int.from_bytes(data[1:3], byteorder="little", signed=True)
         return {
-            'enabled': enabled,
-            'offset_degrees': offset_degrees,
-            'offset_percentage': offset_percentage,
-            'setpoint_minutes': setpoint_minutes,
-            'remaining_minutes': remaining_minutes
+            "enabled": bool(data[0]),
+            "offset_degrees": offset_raw / 100.0,
+            "offset_percentage": int.from_bytes([data[3]], byteorder="little", signed=True),
+            "setpoint_minutes": int.from_bytes(data[4:6], byteorder="little"),
+            "remaining_minutes": int.from_bytes(data[6:8], byteorder="little"),
         }
 
-    async def write_boost(self, enabled: bool, offset_degrees: float, offset_percentage: int, duration_minutes: int) -> bool:
-        """Write boost configuration to device."""
-        # Validate input values
+    async def write_boost(
+        self,
+        enabled: bool,
+        offset_degrees: float,
+        offset_percentage: int,
+        duration_minutes: int,
+    ) -> bool:
+        """Write 8-byte Boost configuration (remaining bytes written as 0 per Section 9.5)."""
         if not (-20 <= offset_degrees <= 20):
-            _LOGGER.error("Temperature offset must be between -20 and 20 degrees: %s", offset_degrees)
+            _LOGGER.error("Boost temperature offset out of range (-20..20): %s", offset_degrees)
             return False
         if not (-100 <= offset_percentage <= 100):
-            _LOGGER.error("Percentage offset must be between -100 and 100: %s", offset_percentage)
+            _LOGGER.error("Boost percentage offset out of range (-100..100): %s", offset_percentage)
             return False
-        if not (0 <= duration_minutes <= 65535):  # max value for uint16
-            _LOGGER.error("Duration must be between 0 and 65535 minutes: %s", duration_minutes)
+        if not (0 <= duration_minutes <= 65535):
+            _LOGGER.error("Boost duration out of range (0..65535): %s", duration_minutes)
             return False
 
-        # Convert temperature to raw value (multiply by 100)
-        # e.g., 21.5 degrees becomes 2150
-        offset_raw = int(round(offset_degrees * 100))
-
-        # Create data packet (8 bytes)
         data = bytearray(8)
-        data[0] = 1 if enabled else 0  # Enable/disable flag
-
-        # Temperature offset as signed int16
-        data[1:3] = offset_raw.to_bytes(2, byteorder='little', signed=True)
-
-        # Percentage offset
-        # Convert percentage offset to signed int8
-        data[3] = offset_percentage.to_bytes(1, byteorder='little', signed=True)[0]
-
-        # Duration setpoint as unsigned int16
-        data[4:6] = duration_minutes.to_bytes(2, byteorder='little')
-
-        # Remaining time bytes are left as 0
-        data[6:8] = (0).to_bytes(2, byteorder='little')
-
-        # Write to device
+        data[0] = 1 if enabled else 0
+        data[1:3] = int(round(offset_degrees * 100)).to_bytes(2, byteorder="little", signed=True)
+        data[3:4] = int(offset_percentage).to_bytes(1, byteorder="little", signed=True)
+        data[4:6] = int(duration_minutes).to_bytes(2, byteorder="little")
+        data[6:8] = b"\x00\x00"
         return await self._ble_write(BOOST_UUID, data, "boost config")
 
-    async def read_heating_mode(self) -> dict:
-        """Read heating mode configuration from device."""
+    async def read_heating_mode(self) -> Optional[dict[str, Any]]:
+        """Read 1-byte Heating Mode."""
         data = await self._ble_read(HEATING_MODE_UUID, "heating mode")
         if not data:
             return None
-
-        # Get mode number from first byte
         mode_number = data[0]
-        mode_name = MODE_MAP.get(mode_number, "Unknown")
-
         return {
-            'mode_number': mode_number,
-            'mode_name': mode_name
+            "mode_number": mode_number,
+            "mode_name": MODE_MAP.get(mode_number, "Unknown"),
         }
 
     async def write_heating_mode(self, mode: int) -> bool:
-        """Write heating mode configuration to device."""
-        # Validate input mode
+        """Write 1-byte Heating Mode and confirm acceptance by reading back (Section 9.4)."""
         if mode not in MODE_MAP:
-            _LOGGER.error(
-                "Invalid heating mode %s. Must be: "
-                "1 (Floor), 2 (Room), 3 (Combination), "
-                "4 (Power), or 5 (Force Control)",
-                mode
+            _LOGGER.error("Invalid heating mode %s (valid: 1..4)", mode)
+            return False
+        if not await self._ble_write(HEATING_MODE_UUID, bytes([mode]), "heating mode"):
+            return False
+        verify = await self._ble_read(HEATING_MODE_UUID, "heating mode confirm")
+        if verify and len(verify) == 1 and verify[0] in MODE_MAP and verify[0] != mode:
+            _LOGGER.warning(
+                "Thermostat %s rejected heating mode %s (remained in %s)",
+                self.mac_address,
+                MODE_MAP.get(mode),
+                MODE_MAP.get(verify[0]),
             )
             return False
+        return True
 
-        # Pack data - just a single byte
-        return await self._ble_write(HEATING_MODE_UUID, bytes([mode]), "heating mode")
+    async def set_heating_mode(self, mode: int) -> None:
+        """Set heating mode."""
+        await self.write_heating_mode(mode)
 
-    async def read_adaptive_temp_control(self) -> dict:
-        """Read adaptive temperature control setting from device."""
+    async def read_power_control_cycle(self) -> Optional[int]:
+        """Read 1-byte Power Control Cycle in minutes (30-180, Section 9.4)."""
+        data = await self._ble_read(POWER_CONTROL_CYCLE_UUID, "power control cycle")
+        if not data:
+            return None
+        return int(data[0])
+
+    async def write_power_control_cycle(self, minutes: int) -> bool:
+        """Write 1-byte Power Control Cycle in minutes (30-180, Section 9.4)."""
+        if not (30 <= minutes <= 180):
+            _LOGGER.error("Power control cycle must be between 30 and 180 minutes: %s", minutes)
+            return False
+        return await self._ble_write(
+            POWER_CONTROL_CYCLE_UUID, bytes([int(minutes)]), "power control cycle"
+        )
+
+    async def read_adaptive_temp_control(self) -> Optional[dict[str, bool]]:
+        """Read Adaptive Temperature Control setting."""
         data = await self._ble_read(ADAPTIVE_TEMPERATURE_CONTROL_UUID, "adaptive temperature control")
         if not data:
             return None
-
-        # Parse first byte as boolean
-        enabled = bool(data[0])
-
-        return {
-            'enabled': enabled
-        }
+        return {"enabled": bool(data[0])}
 
     async def write_adaptive_temp_control(self, enabled: bool) -> bool:
-        """Write adaptive temperature control setting to device."""
-        # Create single byte data
-        data = bytes([1 if enabled else 0])
-
-        return await self._ble_write(ADAPTIVE_TEMPERATURE_CONTROL_UUID, data, "adaptive temperature control")
-
-    async def read_device_name(self) -> Optional[str]:
-        """
-        Read device name via GATT characteristic.
-        
-        Returns:
-            str - Device name if successful, None if failed or device is unnamed
-        """
-        # Device name uses the split protocol (spec 1.1.4, 2.1.2)
-        raw_data = await self._ble_read_split(DEVICE_NAME_UUID, "device name")
-        if raw_data is None:
-            return None
-
-        # Name is padded with null bytes up to 60 bytes
-        name_bytes = raw_data.split(b'\x00')[0]
-
-        # If no actual name data, return None
-        if not name_bytes:
-            return None
-
-        # Decode using UTF-8 to handle Nordic characters
-        try:
-            return name_bytes.decode('utf-8')
-        except UnicodeDecodeError as e:
-            _LOGGER.error("Failed to read device name: %s", e)
-            return None
-
-    async def read_date_and_time(self) -> dict:
-        """Read date and time from device in UTC.
-
-        Returns:
-            dict: UTC time components with keys:
-                year (int): Full year (e.g. 2024)
-                month (int): Month (1-12)
-                day (int): Day of month (1-31) 
-                hour (int): Hour (0-23)
-                minute (int): Minute (0-59)
-                second (int): Second (0-59)
-            None: If read fails
-        """
-        # Read raw data from device
-        data = await self._ble_read(DATE_AND_TIME_UUID, "date and time from device")
-        if data is None:
-            return None
-
-        # Ensure input is the correct length
-        if len(data) != 7:
-            _LOGGER.error("Device timestamp must be 7 bytes long.")
-            return None
-
-        # Extract individual bytes
-        year = int.from_bytes(data[0:2], byteorder="little")
-        month = data[2]
-        date = data[3]
-        hour = data[4]
-        minute = data[5]
-        second = data[6]
-
-        return {
-            "year": year,
-            "month": month,
-            "day": date,
-            "hour": hour,
-            "minute": minute,
-            "second": second
-        }
-
-    async def write_date_and_time(self, year: int, month: int, day: int, hour: int, minute: int, second: int) -> bool:
-        """Write date and time to device.
-        
-        All time values must be in UTC as the device internally operates in UTC time 
-        and handles DST/timezone conversions based on its settings.
-        
-        Args:
-            year: UTC year (0-9999)
-            month: UTC month (1-12)
-            day: UTC day (1-31)
-            hour: UTC hour (0-23)
-            minute: UTC minute (0-59)
-            second: UTC second (0-59)
-            
-        Returns:
-            bool: True if successful, False if failed
-            
-        Note:
-            Device specification 2.2.1: MCU operates in UTC, data collection is 
-            maintained with UTC timestamps. All timestamps must be in UTC regardless 
-            of the device's timezone settings.
-        """
-        # Validate input values
-        if not (0 <= year <= 9999):
-            _LOGGER.error("Invalid UTC year: %s", year)
-            return False
-        if not (1 <= month <= 12):
-            _LOGGER.error("Invalid UTC month: %s", month)
-            return False
-        if not (1 <= day <= 31):
-            _LOGGER.error("Invalid UTC day: %s", day)
-            return False
-        if not (0 <= hour <= 23):
-            _LOGGER.error("Invalid UTC hour: %s", hour)
-            return False
-        if not (0 <= minute <= 59):
-            _LOGGER.error("Invalid UTC minute: %s", minute)
-            return False
-        if not (0 <= second <= 59):
-            _LOGGER.error("Invalid UTC second: %s", second)
-            return False
-
-        _LOGGER.debug(
-            "Writing UTC time to %s for %s: %04d-%02d-%02d %02d:%02d:%02d",
-            self.device_name or "Unknown Device",
-            self.mac_address,
-            year, month, day, hour, minute, second
+        """Write Adaptive Temperature Control setting."""
+        return await self._ble_write(
+            ADAPTIVE_TEMPERATURE_CONTROL_UUID,
+            bytes([1 if enabled else 0]),
+            "adaptive temperature control",
         )
 
-        # Construct byte array according to device spec 2.2.2:
-        # BYTE[0-1]: year as uint16_t
-        # BYTE[2]: month 1-12
-        # BYTE[3]: date 1-31
-        # BYTE[4]: hour 0-23
-        # BYTE[5]: minute 0-59
-        # BYTE[6]: second 0-59
+    async def set_adaptive_temp_control(self, enabled: bool) -> None:
+        """Set adaptive temperature control."""
+        await self.write_adaptive_temp_control(enabled)
+
+    async def read_date_and_time(self) -> Optional[dict[str, int]]:
+        """Read 7-byte UTC Date and Time."""
+        data = await self._ble_read(DATE_AND_TIME_UUID, "date and time")
+        if data is None or len(data) != 7:
+            return None
+        return {
+            "year": int.from_bytes(data[0:2], byteorder="little"),
+            "month": data[2],
+            "day": data[3],
+            "hour": data[4],
+            "minute": data[5],
+            "second": data[6],
+        }
+
+    async def write_date_and_time(
+        self,
+        year: int,
+        month: int,
+        day: int,
+        hour: int,
+        minute: int,
+        second: int,
+    ) -> bool:
+        """Write 7-byte UTC Date and Time."""
+        if not (0 <= year <= 9999 and 1 <= month <= 12 and 1 <= day <= 31):
+            return False
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+            return False
         year_bytes = year.to_bytes(2, byteorder="little")
-        data = bytearray([
-            year_bytes[0],    # First byte of year
-            year_bytes[1],    # Second byte of year
-            month,            # Month
-            day,              # Day
-            hour,             # Hour
-            minute,           # Minute
-            second            # Second
-        ])
+        data = bytearray([year_bytes[0], year_bytes[1], month, day, hour, minute, second])
+        return await self._ble_write(DATE_AND_TIME_UUID, data, "UTC time")
 
-        # Write to device
-        return await self._ble_write(DATE_AND_TIME_UUID, data, "UTC time to device")
-
-    async def sync_date_and_time(self, drift_seconds: float) -> bool:
-        """Set device clock to Home Assistant UTC time.
-
-        Only the clock is written, DST config is left unchanged. After a failed
-        write, no new attempt is made for CLOCK_SYNC_RETRY_DELAY seconds.
-        Successful syncs are not rate limited.
-
-        Args:
-            drift_seconds: Absolute difference between device and HA time, for logging
-
-        Returns:
-            bool: True if the clock was written, False if the write failed or was skipped
-        """
+    async def sync_date_and_time(self, drift_seconds: float = 0.0, force: bool = False) -> bool:
+        """Set device clock to Home Assistant UTC time."""
         failed_at = self._clock_sync_failed_at
-        if failed_at is not None and time.monotonic() - failed_at < CLOCK_SYNC_RETRY_DELAY:
+        if not force and failed_at is not None and time.monotonic() - failed_at < CLOCK_SYNC_RETRY_DELAY:
             return False
 
         device_name = self.device_name or "Unknown Device"
@@ -1068,12 +1292,8 @@ class EnstoThermostatManager:
 
         if success:
             if failed_at is not None:
-                _LOGGER.info(
-                    "Clock synchronization on %s (%s) recovered",
-                    device_name, self.mac_address
-                )
+                _LOGGER.info("Clock synchronization on %s (%s) recovered", device_name, self.mac_address)
                 self._clock_sync_failed_at = None
-            # Format drift as e.g. "3953 d 19 h 1 min", leaving out leading zero units
             days, rem = divmod(int(drift_seconds) // 60, 24 * 60)
             hours, minutes = divmod(rem, 60)
             if days:
@@ -1082,661 +1302,277 @@ class EnstoThermostatManager:
                 drift = f"{hours} h {minutes} min"
             else:
                 drift = f"{minutes} min"
-            _LOGGER.debug(
-                "Clock on %s (%s) drifted %s, synchronized",
-                device_name, self.mac_address, drift
-            )
+            _LOGGER.debug("Clock on %s (%s) drifted %s, synchronized", device_name, self.mac_address, drift)
             return True
 
         if failed_at is None:
             _LOGGER.warning(
                 "Failed to synchronize clock on %s (%s), retrying in %d min",
-                device_name, self.mac_address, CLOCK_SYNC_RETRY_DELAY // 60
-            )
-        else:
-            _LOGGER.debug(
-                "Clock synchronization on %s (%s) still failing",
-                device_name, self.mac_address
+                device_name,
+                self.mac_address,
+                CLOCK_SYNC_RETRY_DELAY // 60,
             )
         self._clock_sync_failed_at = time.monotonic()
         return False
 
-    async def read_daylight_saving(self) -> dict:
-        """Read daylight saving configuration from device.
-        
-        Returns:
-            dict: Configuration with keys:
-                enabled (bool): DST enabled/disabled
-                winter_to_summer_offset (int): Offset in minutes for winter->summer transition
-                summer_to_winter_offset (int): Offset in minutes for summer->winter transition
-                timezone_offset (int): Base timezone offset in minutes from UTC
-            None: If read fails
-        """
-        # Read raw data from device
+    async def read_daylight_saving(self) -> Optional[dict[str, Any]]:
+        """Read 8-byte Daylight Saving Configuration (Section 9.3)."""
         data = await self._ble_read(DAYLIGHT_SAVING_UUID, "daylight saving config")
-        if not data:
+        if not data or len(data) < 8:
             return None
-
-        if len(data) < 8:
-            _LOGGER.error("Invalid daylight saving data length: %d", len(data))
-            return None
-
-        # Parse data
-        enabled = bool(data[0])
-        # bytes 2-3: winter->summer offset (signed int16)
-        winter_to_summer = int.from_bytes(data[2:4], byteorder='little', signed=True)
-        # bytes 4-5: summer->winter offset (signed int16)
-        summer_to_winter = int.from_bytes(data[4:6], byteorder='little', signed=True)
-        # bytes 6-7: timezone offset in minutes (signed int16)
-        timezone_offset = int.from_bytes(data[6:8], byteorder='little', signed=True)
-
         return {
-            'enabled': enabled,
-            'winter_to_summer_offset': winter_to_summer,
-            'summer_to_winter_offset': summer_to_winter,
-            'timezone_offset': timezone_offset
+            "enabled": bool(data[0]),
+            "winter_to_summer_offset": int.from_bytes(data[2:4], byteorder="little", signed=True),
+            "summer_to_winter_offset": int.from_bytes(data[4:6], byteorder="little", signed=True),
+            "timezone_offset": int.from_bytes(data[6:8], byteorder="little", signed=True),
         }
 
     async def write_daylight_saving(
         self,
         enabled: bool,
-        winter_to_summer: int,
-        summer_to_winter: int,
-        timezone_offset: int
+        winter_to_summer: int = 0,
+        summer_to_winter: int = 0,
+        timezone_offset: int = 0,
     ) -> bool:
-        """Write daylight saving configuration to device.
-        
-        According to protocol specification (chapter 2.2.3), device needs proper timezone
-        and DST settings to handle local time display correctly.
-        
-        Args:
-            enabled: Enable/disable daylight saving
-            winter_to_summer: Winter to summer transition offset (Ensto app writes 0, device does not store it)
-            summer_to_winter: Summer to winter transition offset (Ensto app writes 0, device does not store it)
-            timezone_offset: Base timezone offset in minutes (standard time, 120 = UTC+2 for Finland)
-            
-        Note: 
-            For Finland (EET/EEST):
-            - timezone_offset should be 120 (UTC+2)
-            - Device stores timezone_offset as int8, so it must stay within -128...127
-            - Device adds the DST offset automatically when enabled
-        """
+        """Write 8-byte Daylight Saving Configuration (bytes 1..5 reserved = 0, Section 9.3)."""
         data = bytearray(8)
-        data[0] = 1 if enabled else 0  # Enable/disable flag
-        data[1] = 0  # Reserved byte
+        data[0] = 1 if enabled else 0
+        data[1] = 0
+        data[2:4] = int(winter_to_summer).to_bytes(2, byteorder="little", signed=True)
+        data[4:6] = int(summer_to_winter).to_bytes(2, byteorder="little", signed=True)
+        data[6:8] = int(timezone_offset).to_bytes(2, byteorder="little", signed=True)
+        return await self._ble_write(DAYLIGHT_SAVING_UUID, data, "daylight saving config")
 
-        # Winter->summer offset (1h = 60 minutes)
-        data[2:4] = winter_to_summer.to_bytes(2, byteorder='little', signed=True)
-
-        # Summer->winter offset (1h = 60 minutes)
-        data[4:6] = summer_to_winter.to_bytes(2, byteorder='little', signed=True)
-
-        # Timezone offset (UTC+2 = 120 minutes for Finland)
-        data[6:8] = timezone_offset.to_bytes(2, byteorder='little', signed=True)
-
-        if not await self._ble_write(DAYLIGHT_SAVING_UUID, data, "daylight saving config"):
-            return False
-
-        _LOGGER.debug(
-            "Wrote DST config to %s for %s: enabled=%s, timezone=%d min",
-            self.device_name or "Unknown Device",
-            self.mac_address,
-            enabled, timezone_offset
-        )
-        return True
-
-    async def read_floor_limits(self) -> Optional[dict]:
-        """Read floor temperature limits from device.
-             
-        Returns:
-            dict with keys:
-                low_value: Min floor temp in °C (range 5-42)
-                high_value: Max floor temp in °C (range 13-50)
-            None if read fails
-        """
+    async def read_floor_limits(self) -> Optional[dict[str, float]]:
+        """Read 4-byte Floor Limits (Combination mode, ECO16BT, ÷100 °C)."""
         data = await self._ble_read(FLOOR_LIMITS_UUID, "floor limits")
         if not data or len(data) != 4:
             return None
-
         return {
-            'low_value': int.from_bytes(data[0:2], byteorder='little') / 100,
-            'high_value': int.from_bytes(data[2:4], byteorder='little') / 100
+            "low_value": int.from_bytes(data[0:2], byteorder="little") / 100.0,
+            "high_value": int.from_bytes(data[2:4], byteorder="little") / 100.0,
         }
 
     async def write_floor_limits(self, low_value: float, high_value: float) -> bool:
-        """Write floor temperature limits to device.
-
-        Args:
-            low_value: Min floor temp in °C (5-42)
-            high_value: Max floor temp in °C (13-50)
-
-        Returns:
-            True if write successful, False otherwise
-
-        Note:
-            - Min must be at least 8°C lower than max
-            - Used only in combination mode (mode 3)
-            - Min absolute value: 5°C
-            - Max absolute value: 50°C
-        """
-        # Input validation
-        if not (5 <= low_value <= 42):
-            _LOGGER.error("Min floor temp must be between 5-42°C")
+        """Write 4-byte Floor Limits (high must be at least 8 °C above low, Section 9.4)."""
+        if not (5 <= low_value <= 42) or not (13 <= high_value <= 50) or (high_value - low_value < 8):
+            _LOGGER.error("Invalid floor limits: min=%.1f, max=%.1f (must be >=8 °C apart)", low_value, high_value)
             return False
-
-        if not (13 <= high_value <= 50):
-            _LOGGER.error("Max floor temp must be between 13-50°C")
-            return False
-
-        if high_value - low_value < 8:
-            _LOGGER.error("Min must be at least 8°C lower than max")
-            return False
-
         data = bytearray(4)
-        low_raw = int(round(low_value * 100))
-        high_raw = int(round(high_value * 100))
-        data[0:2] = low_raw.to_bytes(2, byteorder='little')
-        data[2:4] = high_raw.to_bytes(2, byteorder='little')
+        data[0:2] = int(round(low_value * 100)).to_bytes(2, byteorder="little")
+        data[2:4] = int(round(high_value * 100)).to_bytes(2, byteorder="little")
+        return await self._ble_write(FLOOR_LIMITS_UUID, data, "floor limits")
 
-        if not await self._ble_write(FLOOR_LIMITS_UUID, data, "floor limits"):
-            return False
-
-        _LOGGER.debug(
-            "Floor limits written successfully: min=%.1f °C, max=%.1f °C",
-            low_value,
-            high_value
-        )
-        return True
-
-    async def read_floor_sensor_config(self) -> Optional[dict]:
-        """Read floor sensor configuration from device.
-
-        Returns:
-            dict with keys:
-                sensor_type (int): Floor sensor type number
-                sensor_missing_limit (int): ADC limit for missing sensor
-                sensor_broken_limit (int): ADC limit for broken sensor
-                resistance_25c (int): Sensor resistance at 25 °C in ohms
-                offset (float): Sensor offset in °C
-            None if read fails
-        """
+    async def read_floor_sensor_config(self) -> Optional[dict[str, Any]]:
+        """Read all 13 bytes of Floor Sensor Type characteristic (Section 9.4)."""
         data = await self._ble_read(FLOOR_SENSOR_TYPE_UUID, "floor sensor config")
-        if not data:
-            return None
+        return decode_floor_sensor_config(data) if data else None
 
-        if len(data) < 13:
-            _LOGGER.error("Invalid floor sensor config data length: %d", len(data))
-            return None
-
-        return {
-            'sensor_type': data[0],
-            'sensor_missing_limit': int.from_bytes(data[1:3], byteorder='little'),
-            'sensor_broken_limit': int.from_bytes(data[7:9], byteorder='little'),
-            'resistance_25c': int.from_bytes(data[9:11], byteorder='little'),
-            'offset': int.from_bytes(data[11:13], byteorder='little', signed=True) / 10
-        }
-
-    async def write_floor_sensor_config(self, params: dict) -> bool:
-        """Write floor sensor configuration to device.
-
-        Args:
-            params: Floor sensor parameters, one of the FLOOR_SENSOR_CONFIG entries
-
-        Returns:
-            True if write successful, False otherwise
-        """
+    async def write_floor_sensor_config(self, params: dict[str, Any]) -> bool:
+        """Write 13-byte Floor Sensor Type preset."""
         data = bytearray(13)
         data[0] = params["sensor_type"]
-        data[1:3] = params["sensor_missing_limit"].to_bytes(2, byteorder='little')
-        data[3:5] = params["sensor_b_value"].to_bytes(2, byteorder='little')
-        data[5:7] = params["pull_up_resistor"].to_bytes(2, byteorder='little')
-        data[7:9] = params["sensor_broken_limit"].to_bytes(2, byteorder='little')
-        data[9:11] = params["resistance_25c"].to_bytes(2, byteorder='little')
-        data[11:13] = params["offset"].to_bytes(2, byteorder='little', signed=True)
-
+        data[1:3] = params["sensor_missing_limit"].to_bytes(2, byteorder="little")
+        data[3:5] = params["sensor_b_value"].to_bytes(2, byteorder="little")
+        data[5:7] = params["pull_up_resistor"].to_bytes(2, byteorder="little")
+        data[7:9] = params["sensor_broken_limit"].to_bytes(2, byteorder="little")
+        data[9:11] = params["resistance_25c"].to_bytes(2, byteorder="little")
+        # Preset table stores raw tenths (-1 = -0.1 °C)
+        raw_offset = int(params["offset"])
+        data[11:13] = raw_offset.to_bytes(2, byteorder="little", signed=True)
         return await self._ble_write(FLOOR_SENSOR_TYPE_UUID, data, "floor sensor config")
 
-    async def read_room_sensor_calibration(self) -> dict:
-        """Read room sensor calibration value."""
-        data = await self._ble_read(CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID, "room sensor calibration")
-        if not data:
-            return None
+    async def write_floor_sensor_offset(self, offset_c: float) -> bool:
+        """Read-modify-write only the floor sensor calibration offset (bytes 11-12, Section 9.4)."""
+        current = self.config_data.get("floor_sensor_type")
+        raw_13b = current.get("raw_data") if isinstance(current, dict) else None
+        if not raw_13b or len(raw_13b) < 13:
+            fresh = await self.read_floor_sensor_config()
+            if not fresh or not fresh.get("raw_data"):
+                return False
+            current = fresh
+            raw_13b = fresh["raw_data"]
 
-        raw_value = int.from_bytes(data[0:2], byteorder='little', signed=True)
-        calibration_value = round(raw_value / 10, 1)
+        payload = encode_floor_sensor_offset_update(raw_13b, offset_c)
+        if not await self._ble_write(FLOOR_SENSOR_TYPE_UUID, payload, "floor sensor calibration"):
+            return False
 
-        return {
-            'calibration_value': calibration_value
-        }
+        updated = decode_floor_sensor_config(payload)
+        if updated:
+            self.config_data["floor_sensor_type"] = updated
+        return True
+
+    async def read_room_sensor_calibration(self) -> Optional[dict[str, Any]]:
+        """Read 2-byte or 18-byte Room Temperature Calibration and Setpoint Limits (Section 9.4)."""
+        data = await self._ble_read(
+            CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID, "room calibration and setpoint limits"
+        )
+        return decode_room_calibration_and_limits(data) if data else None
 
     async def write_room_sensor_calibration(self, value: float) -> bool:
-        """Write room sensor calibration value."""
-        if not (-5.0 <= value <= 5.0):
-            _LOGGER.error("Calibration value must be between -5.0 and +5.0 °C: %s", value)
+        """Write 2-byte room temperature calibration value (-5.0..+5.0 °C, Section 9.4)."""
+        try:
+            payload = encode_room_calibration_only(value)
+        except ValueError as err:
+            _LOGGER.error("%s", err)
+            return False
+        return await self._ble_write(
+            CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID, payload, "room sensor calibration"
+        )
+
+    async def write_setpoint_limit(
+        self,
+        mode_key: str,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+    ) -> bool:
+        """Read-modify-write 18-byte per-mode Setpoint Limits (Section 9.4)."""
+        cal = self.config_data.get("calibration_and_limits")
+        raw_18b = cal.get("raw_data") if isinstance(cal, dict) else None
+        if not raw_18b or len(raw_18b) < 18:
+            fresh = await self.read_room_sensor_calibration()
+            if not fresh or len(fresh.get("raw_data") or b"") < 18:
+                _LOGGER.error("Setpoint limits not supported by firmware on %s", self.mac_address)
+                return False
+            raw_18b = fresh["raw_data"]
+
+        payload = encode_room_calibration_and_limits(
+            raw_18b,
+            mode_key=mode_key,
+            min_val=min_val,
+            max_val=max_val,
+            room_hard_max=self.model_profile.room_max_c,
+        )
+        if not await self._ble_write(
+            CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID, payload, f"setpoint limits ({mode_key})"
+        ):
             return False
 
-        raw_value = int(value * 10)
-        data = raw_value.to_bytes(2, byteorder='little', signed=True)
+        updated = decode_room_calibration_and_limits(payload)
+        if updated:
+            self.config_data["calibration_and_limits"] = updated
+        return True
 
-        return await self._ble_write(CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID, data, "room sensor calibration")
-
-    async def read_software_revision(self) -> Optional[str]:
-        """Read software revision string."""
-        data = await self._ble_read(SOFTWARE_REVISION_UUID, "software revision")
-        if data is None:
+    async def read_heating_power(self) -> Optional[dict[str, int]]:
+        """Read 2-byte nominal Heating Power in watts (Section 9.7)."""
+        data = await self._ble_read(HEATING_POWER_UUID, "heating power")
+        if not data or len(data) < 2:
             return None
-
-        # Parse format: app;ble;bootloader
-        try:
-            return data.decode('utf-8')
-        except UnicodeDecodeError as e:
-            _LOGGER.error("Failed to read software revision: %s", e)
-            return None
-
-    async def read_hardware_revision(self) -> Optional[str]:
-        """Read hardware revision."""
-        data = await self._ble_read(HARDWARE_REVISION_UUID, "hardware revision")
-        if data is None:
-            return None
-
-        hw_version = int.from_bytes(data[0:4], byteorder='little')
-        return str(hw_version)
-
-    async def read_heating_power(self) -> dict:
-        """Read custom heating power configuration from device.
-        
-        Returns:
-            dict with keys:
-                heating_power (int): Heating power in Watts (range 0-9999)
-        """
-
-        # Read raw data from device
-        data = await self._ble_read(HEATING_POWER_UUID, "custom heating power value")
-        if not data:
-            return None
-
-        heating_power = int.from_bytes(data[0:2], byteorder='little')
-
-        return {
-            'heating_power': heating_power
-        }
+        return {"heating_power": int.from_bytes(data[0:2], byteorder="little")}
 
     async def write_heating_power(self, value: int) -> bool:
-        """Write custom heating power configuration to device.
-        
-        Args:
-            value (int): Heating power in Watts (range 0-9999)
-            
-        Returns:
-            bool: True if successful, False otherwise
-        """
-
+        """Write 2-byte nominal Heating Power in watts (0-9999)."""
         if not (0 <= value <= 9999):
-            _LOGGER.error("Heating power value must be between 0 and 9999")
             return False
+        return await self._ble_write(
+            HEATING_POWER_UUID, int(value).to_bytes(2, byteorder="little"), "heating power"
+        )
 
-        data = value.to_bytes(2, byteorder='little')
-
-        return await self._ble_write(HEATING_POWER_UUID, data, "custom heating power value")
-
-    async def read_floor_area(self) -> dict:
-        """Read custom floor area configuration from device.
-        
-        Returns:
-            dict with keys:
-                floor_area (int): Floor area in square meters (m²)
-        """
-            
-        # Read raw data from device
-        data = await self._ble_read(FLOOR_AREA_UUID, "custom floor area value")
-        if not data:
+    async def read_floor_area(self) -> Optional[dict[str, float]]:
+        """Read 2-byte Floor Area To Heat scaled by ÷10 m² (Section 9.7)."""
+        data = await self._ble_read(FLOOR_AREA_UUID, "floor area")
+        if not data or len(data) < 2:
             return None
+        raw = int.from_bytes(data[0:2], byteorder="little")
+        return {"floor_area": round(raw / 10.0, 1)}
 
-        floor_area = int.from_bytes(data[0:2], byteorder='little')
-
-        return {
-            'floor_area': floor_area
-        }
-
-    async def write_floor_area(self, value: int) -> bool:
-        """Write custom floor area configuration to device.
-        
-        Args:
-            value (int): Floor area in square meters (m²)
-            
-        Returns:
-            bool: True if successful, False otherwise
-            
-        Note:
-            Maximum value is 65535 due to uint16_t limitation
-        """
-
-        if not (0 <= value <= 65535):
-            _LOGGER.error("Floor area value must be between 0 and 65535 for uint16_t")
+    async def write_floor_area(self, value: float) -> bool:
+        """Write 2-byte Floor Area To Heat scaled by ×10 (0.0-6553.5 m², Section 9.7)."""
+        if not (0.0 <= value <= 6553.5):
+            _LOGGER.error("Floor area must be between 0.0 and 6553.5 m²: %s", value)
             return False
+        raw = int(round(value * 10))
+        return await self._ble_write(
+            FLOOR_AREA_UUID, raw.to_bytes(2, byteorder="little"), "floor area"
+        )
 
-        data = value.to_bytes(2, byteorder='little')
-
-        return await self._ble_write(FLOOR_AREA_UUID, data, "custom floor area value")
-
-    async def read_energy_unit(self) -> dict:
-        """Read energy unit configuration from device.
-        
-        Returns:
-            dict with keys:
-                currency_code (int): Currency code number
-                currency_name (str): Currency name (e.g. "EUR")
-                currency_symbol (str): Currency symbol (e.g. "€") 
-                price (float): Price per kWh
-                
-        Example return value:
-            {
-                'currency_code': 1,
-                'currency_name': 'EUR',
-                'currency_symbol': '€',
-                'price': 12.34
-            }
-        """
-
-        # Read raw data from device
-        data = await self._ble_read(ENERGY_UNIT_UUID, "energy unit configuration")
-        if not data:
+    async def read_energy_unit(self) -> Optional[dict[str, Any]]:
+        """Read 4-byte Energy Unit currency and price per kWh (Section 9.7)."""
+        data = await self._ble_read(ENERGY_UNIT_UUID, "energy unit")
+        if not data or len(data) < 4:
             return None
-
-        if len(data) < 4:
-            _LOGGER.error("Invalid energy unit data length: %d", len(data))
-            return None
-
-        # Parse currency (first byte)
         currency = data[0]
-
-        # Parse price (bytes 2-3 as unsigned int16, scaled by 100)
-        price_raw = int.from_bytes(data[2:4], byteorder='little')
-        price = price_raw / 100.0
-
+        price_raw = int.from_bytes(data[2:4], byteorder="little")
         return {
-            'currency_code': currency,
-            'currency_name': CURRENCY_MAP.get(currency, "Unknown"),
-            'currency_symbol': CURRENCY_SYMBOLS.get(currency, ""),
-            'price': price
+            "currency_code": currency,
+            "currency_name": CURRENCY_MAP.get(currency, "Unknown"),
+            "currency_symbol": CURRENCY_SYMBOLS.get(currency, ""),
+            "price": price_raw / 100.0,
         }
 
     async def write_energy_unit(self, currency: int, price: float) -> bool:
-        """Write energy unit configuration to device."""
-
-        if not (0 <= price <= 655.35):
-            _LOGGER.error("Price must be between 0 and 655.35: %s", price)
+        """Write 4-byte Energy Unit currency and price per kWh (Section 9.7)."""
+        if currency not in CURRENCY_MAP or not (0 <= price <= 655.35):
             return False
-
-        # Prepare data packet
         data = bytearray(4)
-        data[0] = currency  # Currency code
-        data[1] = 0  # Unused byte
+        data[0] = int(currency)
+        data[1] = 0
+        data[2:4] = int(round(price * 100)).to_bytes(2, byteorder="little")
+        return await self._ble_write(ENERGY_UNIT_UUID, data, "energy unit")
 
-        # Convert price to integer scaled by 100
-        price_raw = int(round(price * 100))
-        data[2:4] = price_raw.to_bytes(2, byteorder='little')
+    async def read_led_brightness(self) -> Optional[dict[str, int]]:
+        """Read 3-byte LED Brightness [red, green, blue] 0-100% (Section 9.7)."""
+        data = await self._ble_read(LED_BRIGHTNESS_UUID, "LED brightness")
+        return decode_led_brightness(data) if data else None
 
-        # Write to device
-        if not await self._ble_write(ENERGY_UNIT_UUID, data, "energy unit configuration"):
+    async def write_led_brightness(self, red: int, green: int, blue: int) -> bool:
+        """Write 3-byte LED Brightness [red, green, blue] 0-100% (Section 9.7)."""
+        payload = encode_led_brightness(red, green, blue)
+        return await self._ble_write(LED_BRIGHTNESS_UUID, payload, "LED brightness")
+
+    async def read_child_lock(self) -> Optional[dict[str, Any]]:
+        """Read 3-byte Child Lock [enabled, pin] (Section 9.7)."""
+        data = await self._ble_read(CHILD_LOCK_UUID, "child lock")
+        return decode_child_lock(data) if data else None
+
+    async def write_child_lock(self, enabled: bool, pin: int | None = None) -> bool:
+        """Write 3-byte Child Lock preserving existing PIN when pin is None (Section 9.7)."""
+        if pin is None:
+            cached = self.config_data.get("child_lock")
+            if not cached:
+                cached = await self.read_child_lock()
+            pin = int(cached.get("pin", 0)) if cached else 0
+        payload = encode_child_lock(enabled, pin)
+        if not await self._ble_write(CHILD_LOCK_UUID, payload, "child lock"):
             return False
-
-        _LOGGER.debug(
-            "Wrote energy unit config for %s (%s) - Currency: %s (%d), Price: %.2f",
-            self.device_name or "Unknown Device", self.mac_address,
-            CURRENCY_MAP.get(currency, "Unknown"), currency, price
-        )
+        self.config_data["child_lock"] = {"enabled": enabled, "pin": pin}
         return True
 
-    async def read_power_consumption(self) -> dict:
-        """Read real time power consumption data.
-        
-        Returns:
-            dict: Dictionary containing:
-                - 'timestamp': datetime object of the header timestamp
-                - 'measurements': List of dicts with:
-                    - 'timestamp': datetime of the measurement
-                    - 'ratio': Power consumption ratio (0-100%)
-        """
-        try:
-            data = await self._ble_read_split(REAL_TIME_INDICATION_POWER_CONSUMPTION_UUID, "power consumption")
-            
-            if not data:
-                _LOGGER.debug("No data received from device")
-                return None
-            
-            if len(data) < 4:
-                _LOGGER.error("Data too short, expected at least 4 bytes for header")
-                return None
+    async def read_power_consumption(self) -> Optional[dict[str, Any]]:
+        """Read 54-byte Power Consumption history (last 25 hours, Section 9.6)."""
+        data = await self._ble_read_split(
+            REAL_TIME_INDICATION_POWER_CONSUMPTION_UUID, "power consumption"
+        )
+        return decode_power_consumption(data) if data else None
 
-            # Restore trailing zeros removed by the split read
-            data = data.ljust(4 + 25 * 2, b'\x00')
+    async def read_monitoring_data(self) -> Optional[dict[str, Any]]:
+        """Read 891-byte Monitoring Data (8d, 13m, 168h temps, Section 9.6)."""
+        data = await self._ble_read_split(MONITORING_DATA_UUID, "monitoring data")
+        return decode_monitoring_data(data) if data else None
 
-            # Parse header timestamp
-            hour = data[0]  # uint8 hour
-            day = data[1]   # uint8 day
-            month = data[2] # uint8 month
-            year = data[3]  # uint8 year (0-255)
-            header_time = datetime(2000 + year, month, day, hour)
-
-            measurements = []
-
-            # Process measurement pairs (delta hour and ratio)
-            for i in range(25):  # Current hour + 24 previous hours
-                offset = 4 + i * 2  # Start after header, 2 bytes per measurement
-                delta_hours = data[offset]
-                ratio = data[offset + 1]
-                
-                # Skip invalid values (0xff)
-                if ratio == 0xff:
-                    continue
-                    
-                measurements.append({
-                    'timestamp': dt_util.as_local(header_time - timedelta(hours=delta_hours)),
-                    'ratio': ratio
-                })
-            
-            return {
-                'timestamp': dt_util.as_local(header_time),
-                'measurements': measurements
-            }
-
-        except Exception as e:
-            _LOGGER.error("Error reading power consumption: %s", e)
-            return None
-
-    async def read_monitoring_data(self) -> Optional[dict]:
-        """Read monitoring data from device which contains power and temperature history.
-        
-        Returns:
-            dict containing:
-                - daily_power: List of last 7 days power consumption data
-                - monthly_power: List of last 12 months power consumption data
-                - temperature_history: List of hourly temperature readings for past week
-            None if read fails
-        """
-        try:
-            data = await self._ble_read_split(MONITORING_DATA_UUID, "monitoring data")
-            if not data:
-                _LOGGER.debug("No monitoring data received from device")
-                return None
-            
-            result = {
-                'daily_power': [],
-                'monthly_power': [],
-                'temperature_history': []
-            }
-
-            # Current position in data array
-            pos = 0
-
-            # Parse daily power data (7 days)
-            # Daily data starts from beginning of the data buffer (pos = 0)
-            # Header: day(1) + month(1) + year(1) = 3 bytes
-            # Data per day: delta_day(1) + ratio(1) = 2 bytes
-            if len(data) >= pos + 3:
-                day = data[pos]
-                month = data[pos + 1]
-                year = data[pos + 2]
-                pos += 3
-
-                # Process 7 days of power data
-                for _ in range(7):
-                    if len(data) >= pos + 2:
-                        delta_days = data[pos]
-                        ratio_raw = data[pos + 1]
-                        
-                        timestamp = dt_util.as_local(datetime(2000 + year, month, day) - timedelta(days=delta_days))
-                        
-                        # Convert raw value to ratio, using None for unset values (0xff)
-                        ratio = None if ratio_raw == 0xff else ratio_raw
-
-                        # Store the values in result
-                        result['daily_power'].append({
-                            'time': timestamp.isoformat(),
-                            'ratio': ratio
-                        })
-                        pos += 2
-
-            # Parse last 12 month power data
-            # Offset calculation: daily data uses 19 bytes, so monthly starts at 19
-            if len(data) >= 19:  # Need at least daily data section length before monthly
-                pos = 19  # Skip daily data section (3 bytes header + 7 * 2 bytes data = 19)
-               
-                # Header: month(1) + year(1) = 2 bytes
-                # Data per month: delta_month(1) + ratio(1) = 2 bytes
-                if len(data) >= pos + 2:
-                    month = data[pos]
-                    year = data[pos + 1]
-                    pos += 2
-
-                    # Process 12 months of power data
-                    for _ in range(12):
-                        if len(data) >= pos + 2:
-                            delta_months = data[pos]
-                            ratio_raw = data[pos + 1]
-
-                            # Calculate timestamp using relativedelta for accurate month subtraction
-                            timestamp = dt_util.as_local(datetime(2000 + year, month, 1) - relativedelta(months=delta_months))
-                           
-                            # Convert raw value to ratio, using None for unset values (0xff)
-                            ratio = None if ratio_raw == 0xff else ratio_raw
-
-                            # Store the values in result
-                            result['monthly_power'].append({
-                                'time': timestamp.isoformat(),
-                                'ratio': ratio
-                            })
-                            pos += 2
-
-            # Parse temperature history (24 hours * 7 days)
-            if len(data) >= 47:  # 19 (daily) + 28 (monthly) bytes minimum before temperature data
-                pos = 47  # Skip daily (19) and monthly (28) data sections
-               
-                # Header: hour(1) + day(1) + month(1) + year(1) = 4 bytes
-                if len(data) >= pos + 4:
-                    hour = data[pos]
-                    day = data[pos + 1]
-                    month = data[pos + 2]
-                    year = data[pos + 3]
-                    pos += 4
-
-                    try:
-                        header_time = datetime(2000 + year, month, day, hour)
-                    except ValueError:
-                        _LOGGER.warning(
-                            "Invalid temperature history header: %02d.%02d.%d %02d:00",
-                            day, month, 2000 + year, hour
-                        )
-                        header_time = None
-
-                    # Process 168 hours (24*7) of temperature data
-                    # Data per hour: delta_hour(1) + floor_temp(2) + room_temp(2) = 5 bytes
-                    for _ in range(168):
-                        if header_time is not None and len(data) >= pos + 5:
-                            delta_hours = data[pos]
-                           
-                            # Get raw temperature values from bytes
-                            floor_temp_raw = int.from_bytes(data[pos+1:pos+3], byteorder='little', signed=True)
-                            room_temp_raw = int.from_bytes(data[pos+3:pos+5], byteorder='little', signed=True)
-
-                            # Calculate timestamp for this measurement
-                            timestamp = dt_util.as_local(header_time - timedelta(hours=delta_hours))
-
-                            # Convert raw values to temperatures, using None for unset values (0x7fff)
-                            floor_temp = None if floor_temp_raw == 0x7fff else floor_temp_raw / 10
-                            room_temp = None if room_temp_raw == 0x7fff else room_temp_raw / 10
-                           
-                            # Store the values in result
-                            result['temperature_history'].append({
-                                'time': timestamp.isoformat(),
-                                'floor_temp': floor_temp,
-                                'room_temp': room_temp,
-                            })
-                            pos += 5
-
-            return result
-
-        except Exception as e:
-            _LOGGER.error("Error reading monitoring data: %s", e)
-            return None
-
-    async def read_vacation_time(self) -> Optional[dict]:
-        """Read vacation time configuration from device."""
+    async def read_vacation_time(self) -> Optional[dict[str, Any]]:
+        """Read 15-byte Vacation Time configuration (Section 9.5)."""
         data = await self._ble_read(VACATION_TIME_UUID, "vacation time")
-        if data is None:
+        if data is None or len(data) < 15:
             return None
-
-        if len(data) < 15:
-            _LOGGER.error("Invalid vacation time data length")
-            return None
-
         try:
-            # Parse wall clock time from device
-            from_year = 2000 + data[0]
-            from_month = data[1]
-            from_day = data[2]
-            from_hour = data[3]
-            from_minute = data[4]
-
-            # Create wall clock time as naive datetime
-            time_from_naive = datetime(from_year, from_month, from_day, from_hour, from_minute)
-            # Assume it's local time and convert to UTC for Home Assistant
+            time_from_naive = datetime(2000 + data[0], data[1], data[2], data[3], data[4])
             time_from = dt_util.as_utc(dt_util.as_local(time_from_naive))
-
-            # Parse time to wall clock time
-            to_year = 2000 + data[5]
-            to_month = data[6]
-            to_day = data[7]
-            to_hour = data[8]
-            to_minute = data[9]
-
-            # Create wall clock time as naive datetime
-            time_to_naive = datetime(to_year, to_month, to_day, to_hour, to_minute)
-            # Assume it's local time and convert to UTC for Home Assistant
+            time_to_naive = datetime(2000 + data[5], data[6], data[7], data[8], data[9])
             time_to = dt_util.as_utc(dt_util.as_local(time_to_naive))
-        except ValueError as e:
-            _LOGGER.error("Error reading vacation time: %s", e)
+        except ValueError as err:
+            _LOGGER.error("Invalid vacation date on %s: %s", self.mac_address, err)
             return None
 
-        # Parse temperature offset
-        offset_temp_raw = int.from_bytes(data[10:12], byteorder='little', signed=True)
-        offset_temperature = offset_temp_raw / 100
-
-        # Parse remaining fields
-        # Convert percentage offset byte to signed int (range -128 to 127)
-        offset_percentage = int.from_bytes([data[12]], byteorder='little', signed=True)
-        enabled = bool(data[13])
-        active = bool(data[14])
-
+        offset_temp_raw = int.from_bytes(data[10:12], byteorder="little", signed=True)
         return {
-            'time_from': time_from,
-            'time_to': time_to,
-            'offset_temperature': offset_temperature,
-            'offset_percentage': offset_percentage,
-            'enabled': enabled,
-            'active': active,
-            'raw_data': data.hex()  # Include raw data for logging
+            "time_from": time_from,
+            "time_to": time_to,
+            "offset_temperature": offset_temp_raw / 100.0,
+            "offset_percentage": int.from_bytes([data[12]], byteorder="little", signed=True),
+            "enabled": bool(data[13]),
+            "active": bool(data[14]),
         }
 
     async def write_vacation_time(
@@ -1745,364 +1581,362 @@ class EnstoThermostatManager:
         time_to: datetime,
         offset_temperature: float,
         offset_percentage: int,
-        enabled: bool
+        enabled: bool,
     ) -> bool:
-        """Write vacation time configuration to device.
-
-        Args:
-            time_from (datetime): Start time of vacation (UTC)
-            time_to (datetime): End time of vacation (UTC)
-            offset_temperature (float): Temperature offset in degrees (-20 to +20)
-            offset_percentage (int): Percentage offset (-100% to 100%)
-            enabled (bool): Enable/disable vacation mode
-        """
-        # Validate input ranges
-        if not (-20 <= offset_temperature <= 20):
-            _LOGGER.error("Temperature offset must be between -20 and +20: %s", offset_temperature)
+        """Write 15-byte Vacation Time configuration (byte 14 active written as 0 per Section 9.5)."""
+        if not (-20 <= offset_temperature <= 20) or not (-100 <= offset_percentage <= 100):
             return False
 
-        if not (-100 <= offset_percentage <= 100):
-            _LOGGER.error("Percentage offset must be between -100 and 100: %s", offset_percentage)
-            return False
-
-        # Convert UTC times to local (wall clock) times
         local_from = dt_util.as_local(time_from)
         local_to = dt_util.as_local(time_to)
-
-        # Format for device (remove timezone info)
         from_year = local_from.year - 2000
-        if not (0 <= from_year <= 255):
-            _LOGGER.error("Start year must be between 2000-2255, got %s", local_from.year)
-            return False
-
         to_year = local_to.year - 2000
-        if not (0 <= to_year <= 255):
-            _LOGGER.error("End year must be between 2000-2255, got %s", local_to.year)
+        if not (0 <= from_year <= 255 and 0 <= to_year <= 255):
             return False
 
-        # Read current settings to preserve active state
-        current_settings = await self.read_vacation_time()
-        current_active = False
-        if current_settings and 'active' in current_settings:
-            current_active = current_settings['active']
-
-        # Create data packet
         data = bytearray(15)
-
-        # Time from (local wall clock)
-        data[0] = from_year
-        data[1] = local_from.month
-        data[2] = local_from.day
-        data[3] = local_from.hour
-        data[4] = local_from.minute
-
-        # Time to (local wall clock)
-        data[5] = to_year
-        data[6] = local_to.month
-        data[7] = local_to.day
-        data[8] = local_to.hour
-        data[9] = local_to.minute
-
-        # Temperature offset
-        temp_raw = int(round(offset_temperature * 100))
-        data[10:12] = temp_raw.to_bytes(2, byteorder='little', signed=True)
-
-        # Percentage and enabled
-        # Convert percentage offset to signed int8
-        data[12] = offset_percentage.to_bytes(1, byteorder='little', signed=True)[0]
-        data[13] = 1 if enabled else 0  # User-set enabled state - byte 13
-        data[14] = 1 if current_active else 0  # Preserve current active state - byte 14 (read only)
-
+        data[0:5] = bytes([from_year, local_from.month, local_from.day, local_from.hour, local_from.minute])
+        data[5:10] = bytes([to_year, local_to.month, local_to.day, local_to.hour, local_to.minute])
+        data[10:12] = int(round(offset_temperature * 100)).to_bytes(2, byteorder="little", signed=True)
+        data[12:13] = int(offset_percentage).to_bytes(1, byteorder="little", signed=True)
+        data[13] = 1 if enabled else 0
+        data[14] = 0
         return await self._ble_write(VACATION_TIME_UUID, data, "vacation time")
 
-    async def read_calendar_mode(self) -> Optional[dict]:
-        """Read calendar mode setting from device.
-        
-        Returns:
-            dict with key 'enabled' (bool) or None if failed
-        """
-        # Read single byte from device
+    async def read_calendar_mode(self) -> Optional[dict[str, bool]]:
+        """Read 1-byte Calendar (Weekly Schedule) Mode."""
         data = await self._ble_read(CALENDAR_MODE_UUID, "calendar mode")
         if not data:
             return None
-
-        enabled = bool(data[0])
-
-        return {'enabled': enabled}
+        return {"enabled": bool(data[0])}
 
     async def write_calendar_mode(self, enabled: bool) -> bool:
-        """Write calendar mode setting to device.
-        
-        Args:
-            enabled: True to enable calendar mode, False to disable
-            
-        Returns:
-            True if successful, False otherwise
-        """
-        # Create single byte data
-        data = bytes([1 if enabled else 0])
+        """Write 1-byte Calendar (Weekly Schedule) Mode."""
+        return await self._ble_write(
+            CALENDAR_MODE_UUID, bytes([1 if enabled else 0]), "calendar mode"
+        )
 
-        # Write to device
-        if not await self._ble_write(CALENDAR_MODE_UUID, data, "calendar mode"):
-            return False
-
-        _LOGGER.debug("Action [Calendar Mode %s] for [%s]: success",
-                     "Enable" if enabled else "Disable", self.mac_address)
-        return True
-
-    async def read_calendar_day(self, day: int) -> Optional[dict]:
-        """Read calendar day programs from device.
-        
-        Args:
-            day: Day number (1=Monday, 7=Sunday)
-            
-        Returns:
-            dict with 'day' and 'programs' list, or None if failed
-        """
-        if not (1 <= day <= 7):
-            _LOGGER.error("Invalid day number: %s (must be 1-7)", day)
+    async def read_schedule_name(self) -> Optional[str]:
+        """Select record 8 and perform segmented read of 61-byte Schedule Name (Section 9.5)."""
+        if not await self._ble_write(CALENDAR_CONTROL_UUID, bytes([8]), "calendar control (name)"):
             return None
+        await asyncio.sleep(0.1)
+        data = await self._ble_read_split(CALENDAR_DAY_UUID, "schedule name")
+        return decode_schedule_name(data) if data else None
 
-        # Write day number to control characteristic
+    async def read_calendar_day(self, day: int) -> Optional[dict[str, Any]]:
+        """Select day 1..7 and read 49-byte Calendar Day record (Section 9.5)."""
+        if not (1 <= day <= 7):
+            return None
         if not await self._ble_write(CALENDAR_CONTROL_UUID, bytes([day]), "calendar control"):
             return None
+        await asyncio.sleep(0.1)
+        data = await self._ble_read_split(CALENDAR_DAY_UUID, f"calendar day {day}")
+        parsed = decode_calendar_day_record(data) if data else None
+        if parsed:
+            parsed["day_name"] = DAY_NAMES.get(day, f"Day {day}")
+        return parsed
 
-        # Add small delay to let device process the request
-        await asyncio.sleep(0.2)
+    async def write_calendar_day(self, day: int, programs: list[dict[str, Any]]) -> bool:
+        """Segmented write of 49-byte Calendar Day record followed by Calendar Control = 0 commit."""
+        try:
+            payload = encode_calendar_day_record(day, programs)
+        except ValueError as err:
+            _LOGGER.error("Invalid calendar day payload: %s", err)
+            return False
 
-        # Read split data from calendar day characteristic
-        data = await self._ble_read_split(CALENDAR_DAY_UUID, "calendar day")
-        if not data:
-            _LOGGER.error("No calendar day data received")
-            return None
+        if not await self._ble_write_split(CALENDAR_DAY_UUID, payload, f"calendar day {day}"):
+            return False
+        await asyncio.sleep(0.1)
+        return await self._ble_write(CALENDAR_CONTROL_UUID, bytes([0]), "calendar confirm")
 
-        # Parse day number
-        day_number = data[0]
-
-        # Valid program data: (length - 1) must be divisible by 8
-        if (len(data) - 1) % 8 != 0:
-            _LOGGER.error("Invalid calendar day data length: %d (not 1 + multiple of 8)", len(data))
-            return None
-
-        # Parse each program (an empty day has no program bytes)
-        programs = []
-        for i in range((len(data) - 1) // 8):
-            offset = 1 + i * 8  # Start after day byte, 8 bytes per program
-
-            temp_offset_raw = int.from_bytes(data[offset + 4:offset + 6], byteorder='little', signed=True)
-
-            programs.append({
-                'start_hour': data[offset],
-                'start_minute': data[offset + 1],
-                'end_hour': data[offset + 2],
-                'end_minute': data[offset + 3],
-                'temp_offset': temp_offset_raw / 100.0,  # Convert from device format (200 = 2.0°C)
-                'power_offset': int.from_bytes([data[offset + 6]], byteorder='little', signed=True),
-                'enabled': bool(data[offset + 7])
-            })
-
+    async def read_weekly_schedule(self) -> Optional[dict[str, Any]]:
+        """Read schedule name (record 8) and all 7 days (records 1..7, Section 9.5)."""
+        name = await self.read_schedule_name()
+        days: dict[str, list[dict[str, Any]]] = {}
+        for day_num in range(1, 8):
+            day_rec = await self.read_calendar_day(day_num)
+            if day_rec is None:
+                return None
+            days[DAY_NAMES[day_num].lower()] = day_rec["programs"]
         return {
-            'day': day_number,
-            'programs': programs
+            "name": name or "",
+            "days": days,
         }
 
-    async def write_calendar_day(self, day: int, programs: list) -> bool:
-        """Write calendar day programs to device.
-        
-        Args:
-            day: Day number (1=Monday, 7=Sunday)
-            programs: List of up to 6 program dicts with keys:
-                     start_hour, start_minute, end_hour, end_minute,
-                     temp_offset, power_offset, enabled
-                     
-        Returns:
-            True if successful, False otherwise
-        """
-        if not (1 <= day <= 7):
-            _LOGGER.error("Invalid day number: %s (must be 1-7)", day)
-            return False
+    async def write_weekly_schedule(
+        self,
+        *,
+        name: str | None = None,
+        days: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> bool:
+        """Write schedule name and/or multiple days, then commit once to flash (Calendar Control = 0)."""
+        wrote_any = False
+        if name is not None:
+            name_payload = encode_schedule_name(name)
+            if not await self._ble_write_split(CALENDAR_DAY_UUID, name_payload, "schedule name"):
+                return False
+            wrote_any = True
+            await asyncio.sleep(0.05)
 
-        if len(programs) > 6:
-            _LOGGER.error("Too many programs: %s (max 6)", len(programs))
-            return False
+        if days:
+            for day_num, programs in sorted(days.items()):
+                day_payload = encode_calendar_day_record(day_num, programs)
+                if not await self._ble_write_split(
+                    CALENDAR_DAY_UUID, day_payload, f"calendar day {day_num}"
+                ):
+                    return False
+                wrote_any = True
+                await asyncio.sleep(0.05)
 
-        # Create 49-byte data packet; unused programs stay all zeros (disabled)
-        data = bytearray(49)
-        data[0] = day
+        if not wrote_any:
+            return True
+        return await self._ble_write(CALENDAR_CONTROL_UUID, bytes([0]), "calendar confirm")
 
-        try:
-            for i, program in enumerate(programs):
-                offset = 1 + i * 8
-
-                # Validate program data
-                for field in ['start_hour', 'start_minute', 'end_hour', 'end_minute', 'temp_offset', 'power_offset', 'enabled']:
-                    if field not in program:
-                        _LOGGER.error("Missing field '%s' in program %d", field, i)
-                        return False
-
-                data[offset] = program['start_hour']
-                data[offset + 1] = program['start_minute']
-                data[offset + 2] = program['end_hour']
-                data[offset + 3] = program['end_minute']
-
-                # Convert temperature offset to device format (20.5°C = 2050)
-                temp_raw = int(round(program['temp_offset'] * 100))
-                data[offset + 4:offset + 6] = temp_raw.to_bytes(2, byteorder='little', signed=True)
-
-                # Power offset as signed int8
-                data[offset + 6] = program['power_offset'].to_bytes(1, byteorder='little', signed=True)[0]
-                data[offset + 7] = 1 if program['enabled'] else 0
-        except Exception as e:
-            _LOGGER.error("Invalid calendar program data: %s", e)
-            return False
-
-        # Tell device which day we're writing to
-        if not await self._ble_write(CALENDAR_CONTROL_UUID, bytes([day]), "calendar control"):
-            return False
-
-        # Write using split protocol
-        if not await self._ble_write_split(CALENDAR_DAY_UUID, bytes(data), "calendar day"):
-            return False
-
-        # Add small delay to let device process the request
-        await asyncio.sleep(0.2)
-
-        # Save to flash (write 0 to control characteristic)
-        return await self._ble_write(CALENDAR_CONTROL_UUID, bytes([0]), "calendar control")
-
-    async def read_force_control(self) -> Optional[dict]:
-        """Read force control / external control configuration from device.
-
-        Returns:
-            dict with keys:
-                enabled (bool): External control enabled/disabled
-                mode (int): External control mode number
-                mode_name (str): Human-readable mode name
-                temperature (float): Absolute temperature for mode 5 (5-35°C)
-                temperature_offset (float): Temperature offset for mode 6 (-20 to +20°C)
-                data_length (int): Length of data received from device
-            None if read fails
-
-        Note:
-            Mode values:
-            - 1 = OFF (disabled)
-            - 5 = Temperature (absolute target, uses byte[8-9])
-            - 6 = Temperature change (offset from normal, uses byte[12-13])
-        """
-        data = await self._ble_read(FORCE_CONTROL_UUID, "force control")
-        if data is None:
+    async def read_external_control(self) -> Optional[dict[str, Any]]:
+        """Read 19-byte External Control characteristic (Section 10.4)."""
+        data = await self._ble_read(EXTERNAL_CONTROL_UUID, "external control")
+        if not data or len(data) < 19:
             return None
+        parsed = decode_external_control(data)
+        if parsed:
+            self.config_data["external_control"] = parsed
+            self.config_data["force_control"] = parsed
+        return parsed
 
-        device_name = self.device_name or "Unknown Device"
-
-        if len(data) >= 19:
-            # Extended 19-byte format
-            mode = data[17]
-
-            # Mode 5 "Temperature": absolute temperature in byte[8-9]
-            temp_raw = int.from_bytes(data[8:10], byteorder='little')
-            temperature = temp_raw / 10.0
-
-            # Mode 6 "Temperature change": offset in byte[12-13] (signed)
-            offset_raw = int.from_bytes(data[12:14], byteorder='little', signed=True)
-            temperature_offset = offset_raw / 10.0
-
-            mode_names = EXTERNAL_CONTROL_MODES
-
-            _LOGGER.debug(
-                "Read Force Control %s for %s: mode=%s, temp=%.1f°C, offset=%+.1f°C",
-                device_name, self.mac_address,
-                mode_names.get(mode, "Unknown"),
-                temperature, temperature_offset
+    def _ensure_not_group_secondary(self) -> None:
+        """Raise EnstoSecondaryWriteBlockedError if device is a secondary in a group (Section 10.4)."""
+        if self.is_secondary_in_group():
+            raise EnstoSecondaryWriteBlockedError(
+                f"Thermostat {self.device_name or self.mac_address} is a secondary in a "
+                "primary-secondary group; modifying External Control is blocked to keep it in the group."
             )
 
-            return {
-                'enabled': mode in (5, 6),
-                'mode': mode,
-                'mode_name': EXTERNAL_CONTROL_MODES.get(mode, "Unknown"),
-                'temperature': temperature,
-                'temperature_offset': temperature_offset,
-                'data_length': len(data)
-            }
+    async def _get_external_control_base(self) -> dict[str, Any]:
+        """Return cached 19-byte External Control state, reading from device once if needed."""
+        cached = self.config_data.get("external_control")
+        if isinstance(cached, dict) and cached.get("raw_data"):
+            return cached
+        fresh = await self.read_external_control()
+        if not fresh:
+            raise HomeAssistantError(f"Could not read External Control from {self.mac_address}")
+        return fresh
 
-        elif len(data) == 1:
-            # Original 1-byte format (potentiometer value only 0-100%)
-            _LOGGER.debug(
-                "Read Force Control %s for %s: legacy 1-byte format, value=%d%%",
-                device_name, self.mac_address, data[0]
-            )
+    async def write_bt_external_control(
+        self,
+        *,
+        flags_bt: int | None = None,
+        abs_floor_bt: float | None = None,
+        abs_room_bt: float | None = None,
+        abs_power_bt: int | None = None,
+        rel_temp_bt: float | None = None,
+        rel_power_bt: int | None = None,
+        persist: bool = True,
+    ) -> bool:
+        """Update Bluetooth External Control channel while preserving IO channel bytes (Section 10.7).
 
-            return {
-                'enabled': False,
-                'mode': 1,
-                'mode_name': "Off",
-                'temperature': 20.0,
-                'temperature_offset': 0.0,
-                'data_length': len(data)
-            }
-
-        _LOGGER.error(
-            "Read Force Control %s for %s: unexpected data length %d",
-            device_name, self.mac_address, len(data)
-        )
-        return None
-
-    async def write_force_control(self, mode: int, temperature: float, temperature_offset: float) -> bool:
-        """Write force control / external control configuration to device.
-
-        Args:
-            enabled: Enable/disable external control
-            mode: External control mode (5=Temperature, 6=Temperature change)
-            temperature: Absolute temperature for mode 5 (5.0 to 50.0°C)
-            temperature_offset: Temperature offset for mode 6 (-20.0 to +20.0°C)
-
-        Returns:
-            True if successful, False otherwise
+        When flags_bt and controller_id do not change, ONLY RAM bytes change on the
+        thermostat — zero flash writes take place.
         """
-        device_name = self.device_name or "Unknown Device"
-
-        # Read current values to preserve unchanged settings
-        current = await self._ble_read(FORCE_CONTROL_UUID, "force control")
-        if not current:
-            _LOGGER.error(
-                "Write Force Control %s for %s: could not read current settings",
-                device_name, self.mac_address
+        self._ensure_not_group_secondary()
+        base = await self._get_external_control_base()
+        if base.get("is_group_secondary_controller"):
+            raise EnstoSecondaryWriteBlockedError(
+                f"Thermostat {self.mac_address} reports group controllerId={base.get('controller_id')}"
             )
-            return False
 
-        # Check for legacy 1-byte format (old firmware)
-        if len(current) < 19:
-            _LOGGER.debug(
-                "Write Force Control %s for %s: device uses legacy 1-byte format, external control not supported",
-                device_name, self.mac_address
+        effective_flags = base["flags_bt"] if flags_bt is None else flags_bt
+        if effective_flags == EXT_MODE_OFF:
+            ctrl_id = CONTROLLER_ID_NONE
+        else:
+            ctrl_id = (
+                base["controller_id"]
+                if base["controller_id"] >= 10
+                else CONTROLLER_ID_HA
             )
-            return False
 
-        # Start with current data
-        data = bytearray(current)
-
-        # Update mode 5 temperature (byte[8-9])
-        temp_value = int(max(5.0, min(35.0, temperature)) * 10)
-        data[8:10] = temp_value.to_bytes(2, byteorder='little')
-
-        # Update mode 6 offset (byte[12-13], signed)
-        offset_value = int(max(-20.0, min(20.0, temperature_offset)) * 10)
-        data[12:14] = offset_value.to_bytes(2, byteorder='little', signed=True)
-
-        # Set mode
-        if mode in EXTERNAL_CONTROL_MODES:
-            data[17] = mode
-
-        if not await self._ble_write(FORCE_CONTROL_UUID, data, "force control"):
-            return False
-
-        mode_names = {2: "Off", 5: "Temperature", 6: "Temperature change"}
-
-        _LOGGER.debug(
-            "Wrote Force Control %s for %s: mode=%s, temp=%.1f°C, offset=%+.1f°C",
-            device_name, self.mac_address,
-            mode_names.get(data[17], "Unknown"),
-            temperature, temperature_offset
+        payload = encode_external_control(
+            base,
+            room_max_c=self.model_profile.room_max_c,
+            flags_bt=effective_flags,
+            controller_id=ctrl_id,
+            abs_floor_bt=abs_floor_bt,
+            abs_room_bt=abs_room_bt,
+            abs_power_bt=abs_power_bt,
+            rel_temp_bt=rel_temp_bt,
+            rel_power_bt=rel_power_bt,
         )
 
+        if not await self._ble_write(EXTERNAL_CONTROL_UUID, payload, "Bluetooth external control"):
+            return False
+
+        updated = decode_external_control(payload)
+        if updated:
+            # Preserve read-only Active bit expectation optimistically until next RTI poll
+            updated["bt_active"] = effective_flags != EXT_MODE_OFF
+            self.config_data["external_control"] = updated
+            self.config_data["force_control"] = updated
+
+            if persist:
+                await self.storage_manager.async_save_external_control_targets(
+                    self.mac_address,
+                    {
+                        "flags_bt": updated["flags_bt"],
+                        "abs_floor_bt": updated["abs_floor_bt"],
+                        "abs_room_bt": updated["abs_room_bt"],
+                        "abs_power_bt": updated["abs_power_bt"],
+                        "rel_temp_bt": updated["rel_temp_bt"],
+                        "rel_power_bt": updated["rel_power_bt"],
+                    },
+                )
+
+        async_dispatcher_send(self.hass, f"ensto_config_updated_{self.mac_address}")
         return True
+
+    async def set_bt_absolute_temperature(self, temperature_c: float) -> bool:
+        """Set active heating target temperature via RAM-backed Bluetooth Absolute control."""
+        heating_mode = "Room"
+        if self.coordinator and self.coordinator.data:
+            heating_mode = self.coordinator.data.get("heating_mode") or heating_mode
+        elif isinstance(self.config_data.get("heating_mode"), dict):
+            heating_mode = self.config_data["heating_mode"].get("mode_name", heating_mode)
+
+        if heating_mode == "Power":
+            raise HomeAssistantError(
+                "Cannot set target temperature while thermostat is in Power duty-cycle mode"
+            )
+
+        if heating_mode == "Floor":
+            return await self.write_bt_external_control(
+                flags_bt=EXT_MODE_ABSOLUTE,
+                abs_floor_bt=temperature_c,
+                abs_room_bt=min(temperature_c, self.model_profile.room_max_c),
+            )
+        return await self.write_bt_external_control(
+            flags_bt=EXT_MODE_ABSOLUTE,
+            abs_room_bt=temperature_c,
+            abs_floor_bt=temperature_c,
+        )
+
+    async def release_bt_external_control(self) -> bool:
+        """Release Bluetooth External Control cleanly (flagsBt=0x00, controllerId=0, Section 10.7)."""
+        return await self.write_bt_external_control(flags_bt=EXT_MODE_OFF)
+
+    async def restore_bt_external_control_if_reset(self) -> bool:
+        """Restore RAM-backed Bluetooth External Control targets if thermostat restarted (Section 10.6)."""
+        if not self.supports_external_control() or self.is_secondary_in_group():
+            return False
+
+        stored = await self.storage_manager.async_load_external_control_targets(self.mac_address)
+        if not stored:
+            return False
+
+        stored_flags = stored.get("flags_bt", EXT_MODE_OFF)
+        if stored_flags not in (EXT_MODE_ABSOLUTE, EXT_MODE_RELATIVE):
+            return False
+
+        current = self.config_data.get("external_control") or await self.read_external_control()
+        if not isinstance(current, dict) or current.get("is_group_secondary_controller"):
+            return False
+
+        # Only restore if the device still has HA's Bluetooth external control enabled in Flash,
+        # indicating HA was not overridden out-of-band, and any RAM target differs from stored.
+        if current.get("flags_bt") != stored_flags:
+            return False
+
+        needs_restore = (
+            abs(current.get("abs_floor_bt", 5.0) - stored.get("abs_floor_bt", 5.0)) >= 0.05
+            or abs(current.get("abs_room_bt", 5.0) - stored.get("abs_room_bt", 5.0)) >= 0.05
+            or current.get("abs_power_bt", 0) != stored.get("abs_power_bt", 0)
+            or abs(current.get("rel_temp_bt", 0.0) - stored.get("rel_temp_bt", 0.0)) >= 0.05
+            or current.get("rel_power_bt", 0) != stored.get("rel_power_bt", 0)
+        )
+        if not needs_restore:
+            return False
+
+        _LOGGER.info(
+            "Restoring RAM Bluetooth External Control targets on %s (%s) after device restart",
+            self.device_name or "Thermostat",
+            self.mac_address,
+        )
+        return await self.write_bt_external_control(
+            flags_bt=stored_flags,
+            abs_floor_bt=stored.get("abs_floor_bt"),
+            abs_room_bt=stored.get("abs_room_bt"),
+            abs_power_bt=stored.get("abs_power_bt"),
+            rel_temp_bt=stored.get("rel_temp_bt"),
+            rel_power_bt=stored.get("rel_power_bt"),
+            persist=False,
+        )
+
+    async def write_io_external_control(
+        self,
+        *,
+        flags_io: int | None = None,
+        abs_floor_io: float | None = None,
+        abs_room_io: float | None = None,
+        abs_power_io: int | None = None,
+        rel_temp_io: float | None = None,
+        rel_power_io: int | None = None,
+    ) -> bool:
+        """Update wired IO input configuration while preserving Bluetooth External Control bytes."""
+        self._ensure_not_group_secondary()
+        base = await self._get_external_control_base()
+
+        payload = encode_external_control(
+            base,
+            room_max_c=self.model_profile.room_max_c,
+            flags_io=flags_io,
+            abs_floor_io=abs_floor_io,
+            abs_room_io=abs_room_io,
+            abs_power_io=abs_power_io,
+            rel_temp_io=rel_temp_io,
+            rel_power_io=rel_power_io,
+        )
+        if not await self._ble_write(EXTERNAL_CONTROL_UUID, payload, "IO external control"):
+            return False
+
+        updated = decode_external_control(payload)
+        if updated:
+            self.config_data["external_control"] = updated
+            self.config_data["force_control"] = updated
+        async_dispatcher_send(self.hass, f"ensto_config_updated_{self.mac_address}")
+        return True
+
+    async def read_primary_control_data(self) -> Optional[dict[str, Any]]:
+        """Read 2- or 3-byte Primary Control Data characteristic (Section 11)."""
+        data = await self._ble_read(PRIMARY_CONTROL_DATA_UUID, "primary control data")
+        return decode_primary_control_data(data) if data else None
+
+    async def read_secondary_devices(self) -> Optional[dict[str, Any]]:
+        """Read Primary Control Data and all Secondary Device Records (Section 11)."""
+        if not self.supports_primary_secondary():
+            raise HomeAssistantError(
+                f"Thermostat {self.device_name or self.mac_address} does not support primary-secondary groups"
+            )
+
+        primary = await self.read_primary_control_data()
+        if not primary:
+            return None
+        self.config_data["primary_control"] = primary
+
+        count = int(primary.get("secondary_count", 0))
+        secondaries: list[dict[str, Any]] = []
+        seen_indices: set[int] = set()
+
+        for _ in range(min(count, 10)):
+            raw_rec = await self._ble_read_split(SECONDARY_DEVICE_RECORD_UUID, "secondary device record")
+            if not raw_rec:
+                break
+            rec = decode_secondary_device_record(raw_rec)
+            if not rec or rec["index"] in seen_indices:
+                break
+            seen_indices.add(rec["index"])
+            secondaries.append(rec)
+
+        return {
+            "role": primary["state_name"],
+            "secondary_count": count,
+            "max_secondaries": primary.get("max_secondaries"),
+            "secondaries": secondaries,
+        }
